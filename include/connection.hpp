@@ -114,10 +114,10 @@ class Connection {
                     read_q.push(buf_[i]);
                 }
             } else if (ec == boost::asio::error::would_block || ec == boost::asio::error::try_again) {
-                is_reading_->store(true);
+                is_reading_->store(false);
                 return;
             } else {
-                is_reading_->store(true);
+                is_reading_->store(false);
                 return;
             }
             read_buffer();
