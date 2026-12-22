@@ -1,0 +1,552 @@
+#pragma once
+#include <netdb.h>
+#include <sys/socket.h>
+
+#include <atomic>
+#include <boost/asio/error.hpp>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/address.hpp>
+#include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/steady_timer.hpp>
+#include <boost/asio/write.hpp>
+#include <boost/lockfree/policies.hpp>
+#include <boost/lockfree/spsc_queue.hpp>
+#include <boost/system/detail/error_category.hpp>
+#include <boost/system/detail/error_code.hpp>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <iomanip>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#include "manage-configuration.hpp"
+#include "packet-proc.hpp"
+
+#define BUF_SIZE 4096
+
+class PacketDB {};
+
+class Connection {
+   public:
+    int fd = -1;
+    std::string addr_str;
+    int port_addr;
+    // int addr_family;
+
+    boost::lockfree::spsc_queue<unsigned char, boost::lockfree::capacity<BUF_SIZE>> read_q;
+
+    boost::asio::ip::tcp::socket sock;
+    boost::asio::ip::tcp::endpoint endpoint;
+
+    // READ_BUFR STUFF
+    APCI active_apci;
+    uint8_t apci_parse_state = 0;  // make private later
+
+    // WRITE_BUFR STUFF
+    std::deque<std::vector<unsigned char>> write_q;
+
+    // IEC104 Connection State
+    uint16_t ssn = 0;  // send sequence no.
+    uint16_t rsn = 0;  // receive sequence no.
+
+    uint16_t updt_s = 0;  // sent sequence no. upto which it has been ack'ed
+    uint16_t updt_r = 0;  // receive sequence no. upto which we have sent ack
+    // connection state - [STARTDT-act sent][STARTDT-con recvd][GI done/pending][async steady_timer underway] LSB->MSB
+    uint8_t connection_state = 0;
+
+    boost::asio::steady_timer t1;
+    boost::asio::steady_timer t2;
+    boost::asio::steady_timer t3;
+
+    uint t1_time = 15;
+    uint t2_time = 10;
+    uint t3_time = 20;
+
+    uint k;
+    uint w;
+
+    Connection(std::string addr_str_f, int port_addr_f, boost::asio::io_context &io_c, uint k_, uint w_)
+        : addr_str(addr_str_f),
+          port_addr(port_addr_f),
+          sock(io_c),
+          t1(io_c),
+          t2(io_c),
+          t3(io_c),
+          k(k_),
+          w(w_),
+          is_alive_(std::make_shared<std::atomic<bool>>(true)),
+          init_(std::make_shared<std::atomic<bool>>(true)),
+          is_reading_(std::make_shared<std::atomic<bool>>(false)){};
+
+    ~Connection() {
+        *is_alive_ = false;
+
+        t1.cancel();
+        t2.cancel();
+        t3.cancel();
+    }
+
+    int initiate_conn() {
+        boost::system::error_code ec;
+        auto addr = boost::asio::ip::make_address(addr_str, ec);
+
+        if (!ec) {
+            endpoint = boost::asio::ip::tcp::endpoint(addr, port_addr);
+            sock.connect(endpoint);
+        } else {
+            // Handle error: addr is default-constructed (unspecified 0.0.0.0)
+            return 1;  // ERROR CODE FOR CONNECTION DIDN'T EVEN TAKE PLACE
+        }
+        sock.non_blocking(true);
+        return 0;
+    }
+    void read_buffer() {
+        is_reading_->store(true);
+        sock.async_read_some(boost::asio::buffer(buf_), [this](boost::system::error_code ec, std::size_t bytes) {
+            if (!ec) {
+                for (std::size_t i = 0; i < bytes; i++) {
+                    read_q.push(buf_[i]);
+                }
+            } else if (ec == boost::asio::error::would_block || ec == boost::asio::error::try_again) {
+                is_reading_->store(true);
+                return;
+            } else {
+                is_reading_->store(true);
+                return;
+            }
+            read_buffer();
+        });
+    }
+
+    void flush_write_buffer() {
+        std::lock_guard<std::mutex> lock(mtx_wrq);
+        flush_write_buffer_locked();
+    }
+    bool check_if_iframe(unsigned char *buf) { return ((uint8_t)buf[1] > 4); }
+
+    void flush_write_buffer_locked() {
+        if (is_writing || write_q.empty()) {
+            return;
+        }
+
+        is_writing = true;
+
+        auto buf = write_q.front().data();
+        size_t n_bytes = write_q.front().size();
+        bool is_iframe = check_if_iframe(buf);
+
+        auto buf_s = boost::asio::buffer(buf, n_bytes);
+        boost::asio::async_write(sock, buf_s,
+                                 [this, is_iframe](const boost::system::error_code &ec, std::size_t bytes_written) {
+                                     std::lock_guard<std::mutex> lock(mtx_wrq);
+                                     if (ec) {
+                                         std::cerr << "Async write failed: " << ec.message() << "\n";
+                                         write_q.clear();  // clear the write_q if error is encountered.
+                                         is_writing = false;
+                                         return;
+                                     } else {
+                                         std::cout << "Sent " << bytes_written << " bytes.\n";
+                                     }
+
+                                     write_q.pop_front();
+                                     is_writing = false;
+
+                                     if (is_iframe) {
+                                         std::lock_guard<std::mutex> lock(mtx_ssn);
+                                         ssn = (ssn + 1) & 0x7FFFU;
+                                     }
+
+                                     flush_write_buffer_locked();
+
+                                     t3.cancel();
+                                     handle_t3_timeout();
+                                 });
+    }
+
+    void send_write_buffer(const unsigned char buf[], int n_bytes) {
+        // buf is guaranteed to be shared
+        std::lock_guard<std::mutex> lock(mtx_wrq);
+        std::vector<unsigned char> push_buf(buf, buf + n_bytes);
+        write_q.push_back(push_buf);
+    }
+
+    int initiate_conn_iec104() {
+        // this function is synchornus -- it is blocking for the main thread as it is the entrypoint
+        int status = initiate_conn();
+        if (status != 0) {
+            return status;  // failed connection.
+        }
+        // connection success
+        // send startdt and wait for startdt-con
+        send_write_buffer(BUFFER_DAT_IEC104::startdt_act, 6);
+        flush_write_buffer();
+        return 0;
+    }
+
+    bool process_packet_asdu() {
+        size_t n_bytes = active_apci.length - 4;
+
+        if (n_bytes > read_q.read_available()) {
+            return false;
+        }
+
+        unsigned char *buf = new unsigned char[n_bytes];
+
+        std::cout << "ASDU (" << n_bytes << " bytes): ";
+        for (size_t i = 0; i < n_bytes; i++) {
+            buf[i] = read_q.front();
+            read_q.pop();
+            std::cout << std::hex << std::setw(2) << std::setfill('0') << static_cast<unsigned int>(buf[i]) << " ";
+        }
+
+        std::cout << std::dec << "\n";
+
+        // re-initialize the active_apci
+        active_apci = {};
+
+        delete[] buf;
+        return true;
+    }
+
+    void process_packet_apci() {
+        // PROCESSES FRAMES.
+
+        // READ NON PARSABLE STUFF
+        if ((apci_parse_state & 0x01U) != 0) {
+            // apci has been parsed and it is an I-Frame
+            if (!process_packet_asdu()) {
+                return;
+            }
+            apci_parse_state = 0x00U;  // reset the parser state
+        } else {
+            while (!read_q.empty() && (uint8_t)read_q.front() != 0x68U) {
+                read_q.pop();
+            }
+        }
+
+        // Front of it has been reached.
+        // Check if at least ACPI can be read
+        if (read_q.read_available() < 6) {
+            // not enough for APCI to be parsed
+        } else {
+            // take APCI out and parse.
+            read_q.pop();  // pop out header
+
+            uint8_t len = read_q.front();  // LENGTH OF PACKET FOLLOWING APCI
+            read_q.pop();
+
+            uint8_t ctrl[4];
+
+            ctrl[0] = read_q.front();
+            read_q.pop();
+            ctrl[1] = read_q.front();
+            read_q.pop();
+            ctrl[2] = read_q.front();
+            read_q.pop();
+            ctrl[3] = read_q.front();
+            read_q.pop();
+
+            if (len > 4) {
+                // I-Frame
+                apci_parse_state = 0x01U;  // apci_parse_state | 0x01U
+                active_apci.start = '\x68';
+                active_apci.length = len;
+                memcpy(active_apci.control, ctrl, 4 * sizeof(uint8_t));
+
+                // check for piggy backing
+
+                bool sync_ok = false;
+                {
+                    std::lock_guard<std::mutex> lock(mtx_ssn);
+                    std::lock_guard<std::mutex> lock2(mtx_rsn);
+
+                    // CHECK THIS LATER
+                    uint16_t n_s = (ctrl[1] << 7) + (ctrl[0] >> 1);
+                    uint16_t n_r = (ctrl[3] << 7) + (ctrl[2] >> 1);
+
+                    // if (n_r <= (ssn & 0x7FFFU) && n_r >= updt_s && n_s <= (rsn & 0x7FFFU) && n_s >= updt_r) {
+
+                    if (((n_r - updt_s) & 0x7FFFU) <= ((ssn - updt_s) & 0x7FFFU)) {
+                        // successful communication.
+                        // updt_r = n_r;
+                        sync_ok = true;
+
+                        updt_s = n_r;
+                        // okay sync worked.
+                        // restart timer
+                    }
+
+                    rsn = (rsn + 1) & 0x7FFFU;
+                }
+
+                if (!sync_ok) {
+                    std::cout << "[ERROR] Synchronization error\n";
+                } else {
+                    // restart the timer on t1.
+                    t1.cancel();
+                    t3.cancel();
+                    handle_t3_timeout();
+                    if (!t2_running_) {
+                        handle_t2_timeout();
+                    }
+                }
+                return;
+            } else {
+                // S-frame or U-frame
+                if ((ctrl[0] & 0x02U) != 0 && (ctrl[0] & 0x01U) != 0) {
+                    // U frame
+                    if (ctrl[0] == '\x0B') {
+                        // STARTDT-CON is received
+                        connection_state = connection_state | 0x02U;
+                        t1.cancel();
+                        handle_t3_timeout();
+
+                    } else if (ctrl[0] == '\x43') {
+                        // test-act received
+                        craft_and_send_testfrcon();
+                        t1.cancel();
+                        t3.cancel();
+                        handle_t3_timeout();
+                    } else if (ctrl[0] == (uint8_t)'\x83') {
+                        // test-con received
+                        t1.cancel();
+                        t3.cancel();
+                        handle_t3_timeout();
+                    }
+
+                } else {
+                    // S frame
+                    // UPDATE THE COUNTS
+
+                    bool sync_ok = false;
+                    {
+                        std::lock_guard<std::mutex> lock(mtx_ssn);
+                        uint16_t n_r = (ctrl[3] << 7) + (ctrl[2] >> 1);
+                        if (n_r <= (ssn & 0x7FFFU)) {
+                            // successful communication.
+                            updt_s = n_r;
+                            sync_ok = true;
+                        }
+                    }
+
+                    if (sync_ok) {
+                        t1.cancel();
+                        // handle_t1_timeout();
+                        t3.cancel();
+                        handle_t3_timeout();
+                    } else {
+                        std::cout << "[ERROR] Synchronization error\n";
+                    }
+                }
+
+                apci_parse_state = 0x00U;  // no need to look at following elements unless ASDU
+
+                // sets rsn to rsn + 1
+                // uint16_t rsn_old = rsn.fetch_add(1,std::memory_order_acq_rel);
+                /*
+                {
+                    std::lock_guard<std::mutex> lock(mtx_rsn);
+                    rsn = rsn + 1;
+                }*/
+            }
+        }
+    }
+
+    void craft_and_send_s_frame() {
+        // create the frame and push it to buffer I guess
+        std::lock_guard<std::mutex> lock(mtx_rsn);
+        uint8_t buf[] = {0x68, 0x04, 0x01, 0x00, 0x00, 0x00};
+        {
+            // move lock to here if deadlock is encountered.
+            uint16_t rsn_dat = (rsn & 0x7FFFU) << 1;
+            // a b c | d e f g -> a b c d | e f g 0
+            uint8_t b1_rsn = (uint8_t)(rsn_dat & 0x00FEU);
+            uint8_t b2_rsn = (uint8_t)((rsn_dat & 0xFF00U) >> 8);
+
+            buf[4] = b1_rsn;
+            buf[5] = b2_rsn;
+            updt_r = rsn;
+        }
+
+        send_write_buffer((unsigned char *)buf, 6);
+        flush_write_buffer();
+    }
+
+    void craft_and_send_testfract() {
+        std::lock_guard<std::mutex> lock(mtx_rsn);
+        uint8_t buf[] = {0x68, 0x04, 0x43, 0x00, 0x00, 0x00};
+
+        send_write_buffer((unsigned char *)buf, 6);
+        flush_write_buffer();
+    }
+
+    void craft_and_send_testfrcon() {
+        std::lock_guard<std::mutex> lock(mtx_rsn);
+        uint8_t buf[] = {0x68, 0x04, 0x83, 0x00, 0x00, 0x00};
+
+        send_write_buffer((unsigned char *)buf, 6);
+        flush_write_buffer();
+    }
+
+    void handle_t1_timeout() {
+        t1.expires_after(std::chrono::seconds(t1_time));
+        t1.async_wait([this, alive = is_alive_, init = init_](const boost::system::error_code &ec) {
+            if (!*alive) {
+                return;
+            }
+
+            if (!ec) {
+                // close connection.
+                std::cout << "[ERROR] T1 expired\n";
+                boost::system::error_code ec;
+                sock.shutdown(boost::asio::ip::tcp::socket::shutdown_both, ec);
+                sock.close(ec);
+                init_->store(true);
+
+                connection_state = 0x00U;  // reset connection state
+                // somehow stop all timers.
+                t1.cancel();
+
+                return;
+            } else {
+                if (ec == boost::asio::error::operation_aborted) {
+                    // we cool.
+                }
+            }
+        });
+    }
+
+    void handle_t2_timeout() {
+        t2_running_ = true;
+        t2.expires_after(std::chrono::seconds(t2_time));
+        t2.async_wait([this, alive = is_alive_, init = init_](const boost::system::error_code &ec) {
+            t2_running_ = false;
+            if (!*alive) {
+                return;
+            }
+
+            if (!ec) {
+                craft_and_send_s_frame();
+                // handle_t1_timeout();
+            } else {
+                if (ec == boost::asio::error::operation_aborted) {
+                    // send s frame and start new timer
+                    // if (!*init) handle_t2_timeout();
+                }
+            }
+        });
+    }
+
+    void handle_t3_timeout() {
+        t3.expires_after(std::chrono::seconds(t3_time));
+        t3.async_wait([this, alive = is_alive_](const boost::system::error_code &ec) {
+            if (!*alive) {
+                return;
+            }
+
+            if (!ec) {
+                // timer expired
+                // send TESTFR-act
+                // set a status bit saying it is waiting for TESTFR timeout.
+                craft_and_send_testfract();
+                t1.cancel();
+                handle_t1_timeout();
+            } else {
+                if (ec == boost::asio::error::operation_aborted) {
+                    // ehh chill
+                }
+            }
+        });
+    }
+
+    void manage_timer_init() {
+        // handle t1
+        // handle_t1_timeout();
+
+        // t2.expires_after(std::chrono::seconds(t2_time));
+        /* t2.async_wait([this, alive = is_alive_](const boost::system::error_code &ec) {
+            if (!*alive) {
+                return;
+            }
+
+            if (!ec) {
+                craft_and_send_s_frame();
+            } else {
+                if (ec == boost::asio::error::operation_aborted) {
+                    // send s frame and start new timer
+                }
+            }
+            });*/
+    }
+
+    void single_loop() {
+        if ((connection_state & 0x01U) == 0) {
+            // STARTDT-act not sent
+            initiate_conn_iec104();
+            connection_state = connection_state | 0x01U;
+            init_->store(
+                false);  // init_ stores the status if we are init-ing the whole conn -- primarily for cancelling t2
+
+            t1.cancel();
+            handle_t1_timeout();
+        }
+
+        if (is_reading_->load(std::memory_order_relaxed) != true) {
+            read_buffer();
+        }
+        process_packet_apci();
+
+        bool send_s_frame_early = false;
+        {
+            std::lock_guard<std::mutex> lock(mtx_rsn);
+            // check if update_r -> wait if we have exceeded k without any
+            if (((rsn - updt_r) & 0x7FFFU) >= w) {  // or maybe w
+                // now if k is greater -- that is n packets are sent,
+                // wait for the rsn to come. (no need to send any ssn stuff)
+                // SEND ACKNOWLEDGEMENT
+                send_s_frame_early = true;
+            }
+        }
+
+        if (send_s_frame_early) {
+            craft_and_send_s_frame();
+            t2.cancel();
+            t2_running_ = false;
+        }
+
+        if ((connection_state & 0x02U) == 0) {
+            // STARTDT-con not received
+            return;
+        } else {
+            // startup the system to start sending acknowledgements and stuff.
+            if ((connection_state & 0x08U) == 0) {
+                // timer not yet started and STARTDT-con is received
+                // manage_timer_init();
+                // handle_t2_timeout();
+                connection_state = connection_state | 0x08U;
+            }
+        }
+
+        // process_writes();
+    }
+
+   private:
+    bool is_writing = false;   // used by the async write stuff.
+    bool t2_running_ = false;
+    std::mutex mtx_rsn;
+    std::mutex mtx_ssn;
+    std::mutex mtx_wrq;  // write deque mutex
+
+    // boolean - is_alive
+    std::shared_ptr<std::atomic<bool>> is_alive_;
+    std::shared_ptr<std::atomic<bool>> init_;
+    std::shared_ptr<std::atomic<bool>> is_reading_;
+
+    std::array<unsigned char, BUF_SIZE> buf_;
+};
