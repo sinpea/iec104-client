@@ -9,6 +9,9 @@
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/write.hpp>
+#include <boost/interprocess/creation_tags.hpp>
+#include <boost/interprocess/interprocess_fwd.hpp>
+#include <boost/interprocess/ipc/message_queue.hpp>
 #include <boost/lockfree/policies.hpp>
 #include <boost/lockfree/spsc_queue.hpp>
 #include <boost/system/detail/error_category.hpp>
@@ -26,6 +29,7 @@
 #include <vector>
 
 #include "manage-configuration.hpp"
+#include "message_structs.hpp"
 #include "packet-proc.hpp"
 
 #define BUF_SIZE 4096
@@ -34,19 +38,25 @@ class PacketDB {};
 
 class Connection {
    public:
-    int fd = -1;
     std::string addr_str;
+
+    std::string ui_mq_id;
+    std::string client_mq_id;
+
     int port_addr;
-    // int addr_family;
 
     boost::lockfree::spsc_queue<unsigned char, boost::lockfree::capacity<BUF_SIZE>> read_q;
 
     boost::asio::ip::tcp::socket sock;
     boost::asio::ip::tcp::endpoint endpoint;
 
+    boost::interprocess::message_queue ui_mq;
+    boost::interprocess::message_queue client_mq;
+
     // READ_BUFR STUFF
     APCI active_apci;
-    uint8_t apci_parse_state = 0;  // make private later
+    uint8_t apci_parse_state =
+        0;  // make private later [0x01 -> parsing asdu | 0x00 -> parsing apci]
 
     // WRITE_BUFR STUFF
     std::deque<std::vector<unsigned char>> write_q;
@@ -57,27 +67,38 @@ class Connection {
 
     uint16_t updt_s = 0;  // sent sequence no. upto which it has been ack'ed
     uint16_t updt_r = 0;  // receive sequence no. upto which we have sent ack
-    // connection state - [STARTDT-act sent][STARTDT-con recvd][GI done/pending][async steady_timer underway] LSB->MSB
+    // connection state - [STARTDT-act sent][STARTDT-con recvd][GI sent][GI recvd] LSB->MSB
     uint8_t connection_state = 0;
 
     boost::asio::steady_timer t1;
     boost::asio::steady_timer t2;
     boost::asio::steady_timer t3;
 
-    uint t1_time = 15;
-    uint t2_time = 10;
-    uint t3_time = 20;
+    uint t1_time;
+    uint t2_time;
+    uint t3_time;
 
     uint k;
     uint w;
 
-    Connection(std::string addr_str_f, int port_addr_f, boost::asio::io_context &io_c, uint k_, uint w_)
+    Connection(std::string addr_str_f, int port_addr_f, boost::asio::io_context &io_c,
+               std::string client_mq_id_, std::string ui_mq_id_, uint k_, uint w_, uint t1_,
+               uint t2_, uint t3_)
         : addr_str(addr_str_f),
+          ui_mq_id(ui_mq_id_),
+          client_mq_id(client_mq_id_),
           port_addr(port_addr_f),
           sock(io_c),
+          ui_mq(
+              boost::interprocess::message_queue(boost::interprocess::open_only, ui_mq_id.c_str())),
+          client_mq(boost::interprocess::message_queue(boost::interprocess::open_only,
+                                                       client_mq_id.c_str())),
           t1(io_c),
           t2(io_c),
           t3(io_c),
+          t1_time(t1_),
+          t2_time(t2_),
+          t3_time(t3_),
           k(k_),
           w(w_),
           is_alive_(std::make_shared<std::atomic<bool>>(true)),
@@ -98,7 +119,11 @@ class Connection {
 
         if (!ec) {
             endpoint = boost::asio::ip::tcp::endpoint(addr, port_addr);
-            sock.connect(endpoint);
+            try {
+                sock.connect(endpoint);
+            } catch (const boost::system::system_error &e) {
+                return 1;
+            }
         } else {
             // Handle error: addr is default-constructed (unspecified 0.0.0.0)
             return 1;  // ERROR CODE FOR CONNECTION DIDN'T EVEN TAKE PLACE
@@ -108,20 +133,22 @@ class Connection {
     }
     void read_buffer() {
         is_reading_->store(true);
-        sock.async_read_some(boost::asio::buffer(buf_), [this](boost::system::error_code ec, std::size_t bytes) {
-            if (!ec) {
-                for (std::size_t i = 0; i < bytes; i++) {
-                    read_q.push(buf_[i]);
-                }
-            } else if (ec == boost::asio::error::would_block || ec == boost::asio::error::try_again) {
-                is_reading_->store(false);
-                return;
-            } else {
-                is_reading_->store(false);
-                return;
-            }
-            read_buffer();
-        });
+        sock.async_read_some(boost::asio::buffer(buf_),
+                             [this](boost::system::error_code ec, std::size_t bytes) {
+                                 if (!ec) {
+                                     for (std::size_t i = 0; i < bytes; i++) {
+                                         read_q.push(buf_[i]);
+                                     }
+                                 } else if (ec == boost::asio::error::would_block ||
+                                            ec == boost::asio::error::try_again) {
+                                     is_reading_->store(false);
+                                     return;
+                                 } else {
+                                     is_reading_->store(false);
+                                     return;
+                                 }
+                                 read_buffer();
+                             });
     }
 
     void flush_write_buffer() {
@@ -142,31 +169,32 @@ class Connection {
         bool is_iframe = check_if_iframe(buf);
 
         auto buf_s = boost::asio::buffer(buf, n_bytes);
-        boost::asio::async_write(sock, buf_s,
-                                 [this, is_iframe](const boost::system::error_code &ec, std::size_t bytes_written) {
-                                     std::lock_guard<std::mutex> lock(mtx_wrq);
-                                     if (ec) {
-                                         std::cerr << "Async write failed: " << ec.message() << "\n";
-                                         write_q.clear();  // clear the write_q if error is encountered.
-                                         is_writing = false;
-                                         return;
-                                     } else {
-                                         std::cout << "Sent " << bytes_written << " bytes.\n";
-                                     }
+        boost::asio::async_write(
+            sock, buf_s,
+            [this, is_iframe](const boost::system::error_code &ec, std::size_t bytes_written) {
+                std::lock_guard<std::mutex> lock(mtx_wrq);
+                if (ec) {
+                    std::cerr << "Async write failed: " << ec.message() << "\n";
+                    write_q.clear();  // clear the write_q if error is encountered.
+                    is_writing = false;
+                    return;
+                } else {
+                    std::cout << "Sent " << bytes_written << " bytes.\n";
+                }
 
-                                     write_q.pop_front();
-                                     is_writing = false;
+                write_q.pop_front();
+                is_writing = false;
 
-                                     if (is_iframe) {
-                                         std::lock_guard<std::mutex> lock(mtx_ssn);
-                                         ssn = (ssn + 1) & 0x7FFFU;
-                                     }
+                if (is_iframe) {
+                    std::lock_guard<std::mutex> lock(mtx_ssn);
+                    ssn = (ssn + 1) & 0x7FFFU;
+                }
 
-                                     flush_write_buffer_locked();
+                flush_write_buffer_locked();
 
-                                     t3.cancel();
-                                     handle_t3_timeout();
-                                 });
+                t3.cancel();
+                handle_t3_timeout();
+            });
     }
 
     void send_write_buffer(const unsigned char buf[], int n_bytes) {
@@ -191,26 +219,33 @@ class Connection {
 
     bool process_packet_asdu() {
         size_t n_bytes = active_apci.length - 4;
-
+        boost::system::error_code ec;
         if (n_bytes > read_q.read_available()) {
             return false;
         }
+        MessageQueueData *dat = new MessageQueueData();
 
-        unsigned char *buf = new unsigned char[n_bytes];
+        dat->message_type = MessageType::ASDU_RECV;
+        dat->timestamp_ns = get_unix_time();
+        dat->connection_id = generate_connection_id(addr_str, ec);
+        dat->length = n_bytes;
+        dat->message_id = 0;  // TODO: setup later
 
         std::cout << "ASDU (" << n_bytes << " bytes): ";
         for (size_t i = 0; i < n_bytes; i++) {
-            buf[i] = read_q.front();
+            dat->data[i] = read_q.front();
             read_q.pop();
-            std::cout << std::hex << std::setw(2) << std::setfill('0') << static_cast<unsigned int>(buf[i]) << " ";
+            std::cout << std::hex << std::setw(2) << std::setfill('0')
+                      << static_cast<unsigned int>(dat->data[i]) << " ";
         }
 
         std::cout << std::dec << "\n";
-
+        ui_mq.send(dat, sizeof(MessageQueueData), 1);  // TODO: Setting priority -- message sent
+        // send the buf data structure to the
         // re-initialize the active_apci
         active_apci = {};
 
-        delete[] buf;
+        delete dat;
         return true;
     }
 
@@ -270,7 +305,8 @@ class Connection {
                     uint16_t n_s = (ctrl[1] << 7) + (ctrl[0] >> 1);
                     uint16_t n_r = (ctrl[3] << 7) + (ctrl[2] >> 1);
 
-                    // if (n_r <= (ssn & 0x7FFFU) && n_r >= updt_s && n_s <= (rsn & 0x7FFFU) && n_s >= updt_r) {
+                    // if (n_r <= (ssn & 0x7FFFU) && n_r >= updt_s && n_s <= (rsn & 0x7FFFU) && n_s
+                    // >= updt_r) {
 
                     if (((n_r - updt_s) & 0x7FFFU) <= ((ssn - updt_s) & 0x7FFFU)) {
                         // successful communication.
@@ -394,9 +430,53 @@ class Connection {
         flush_write_buffer();
     }
 
+    void craft_and_send_i_frame(std::vector<uint8_t> &asdu) {
+        // craft apci
+        APCI_I *apci = new APCI_I();
+
+        apci->start = 0x68;
+        apci->length = asdu.size() + 4;
+
+        uint16_t iframe_n_s;
+        uint16_t iframe_n_r;
+        {
+            std::lock_guard<std::mutex> lock(mtx_ssn);
+            iframe_n_s = ((ssn & 0x7FFFU) << 1);
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(mtx_rsn);
+            iframe_n_r = ((rsn & 0x7FFFU) << 1);
+        }
+
+        apci->control_1 = iframe_n_s;
+        apci->control_2 = iframe_n_r;
+
+        unsigned char *buf = new unsigned char[asdu.size() + 6];
+        unsigned char *apci_uchar_ptr = (unsigned char *)apci;
+
+        for (int i = 0; i < 6; i++) {
+            buf[i] = apci_uchar_ptr[i];
+        }
+
+        for (int i = 0; i < asdu.size(); i++) {
+            buf[i + 6] = (unsigned char)asdu[i];
+        }
+
+        send_write_buffer(buf, asdu.size() + 6);
+        flush_write_buffer();
+
+        delete[] buf;
+        delete apci;
+    }
+
+    void craft_and_send_gi_act() {}
+
     void handle_t1_timeout() {
+        t1_running_ = true;
         t1.expires_after(std::chrono::seconds(t1_time));
         t1.async_wait([this, alive = is_alive_, init = init_](const boost::system::error_code &ec) {
+            t1_running_ = false;
             if (!*alive) {
                 return;
             }
@@ -488,11 +568,13 @@ class Connection {
     void single_loop() {
         if ((connection_state & 0x01U) == 0) {
             // STARTDT-act not sent
-            initiate_conn_iec104();
+            int status = initiate_conn_iec104();
+            if (status != 0) {
+                return;
+            }
             connection_state = connection_state | 0x01U;
-            init_->store(
-                false);  // init_ stores the status if we are init-ing the whole conn -- primarily for cancelling t2
-
+            init_->store(false);  // init_ stores the status if we are init-ing the whole conn --
+                                  // primarily for cancelling t2
             t1.cancel();
             handle_t1_timeout();
         }
@@ -525,11 +607,32 @@ class Connection {
             return;
         } else {
             // startup the system to start sending acknowledgements and stuff.
-            if ((connection_state & 0x08U) == 0) {
-                // timer not yet started and STARTDT-con is received
-                // manage_timer_init();
-                // handle_t2_timeout();
-                connection_state = connection_state | 0x08U;
+            {
+                // now look for stuff in the inter-process queue to get the stuff.
+                // push to ui_queue | pop from client_queue
+
+                auto timeout = std::chrono::system_clock::now() + std::chrono::milliseconds(500);
+                size_t n_msg = client_mq.get_num_msg();
+
+                uint priority;
+                size_t recvd_size;
+                MessageQueueData *mdat = new MessageQueueData[n_msg];
+                for (size_t i = 0; i < n_msg; i++) {
+                    bool recvd = client_mq.timed_receive((void *)((MessageQueueData *)(mdat + i)),
+                                                         sizeof(MessageQueueData), recvd_size,
+                                                         priority, timeout);
+                    if (recvd) {
+                        // received data -- process
+                        if (mdat[i].message_type == MessageType::SEND_ASDU) {
+                            std::vector<uint8_t> send_m(mdat[i].data,
+                                                        mdat[i].data + mdat[i].length);
+                            craft_and_send_i_frame(send_m);
+                            if (!t1_running_) {
+                                handle_t1_timeout();
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -537,8 +640,10 @@ class Connection {
     }
 
    private:
-    bool is_writing = false;   // used by the async write stuff.
+    bool is_writing = false;  // used by the async write stuff.
     bool t2_running_ = false;
+    bool t1_running_ = false;
+
     std::mutex mtx_rsn;
     std::mutex mtx_ssn;
     std::mutex mtx_wrq;  // write deque mutex

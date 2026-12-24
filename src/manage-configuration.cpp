@@ -1,91 +1,44 @@
 #include "manage-configuration.hpp"
-#include <arpa/inet.h>
-#include <cstddef>
-#include <cstring>
-#include <iostream>
-#include <netdb.h>
-#include <glaze/json.hpp>
-#include <netinet/in.h>
-#include <sys/socket.h>
 
-client_config* validate_load_iec104_config(std::string filepath){
-    client_config_parse c_conf;
-    auto r_err = glz::read_file_json(c_conf,filepath,std::string{});
-    /*
-    Vallidation Procedure: 
-    - Check if the IP's are actually reachable.
-    - If IP's are actually reachable    
-    - If the ports can actually be bound to?
-    */
+#include <toml++/impl/node_view.hpp>
+#include <toml++/impl/parser.hpp>
+#include <toml++/impl/table.hpp>
+#include <toml++/toml.hpp>
 
-    //TODO: later
+void get_config(const std::string &file_pth, std::vector<rtu_config> &r_config) {
+    toml::table tbl = toml::parse_file(file_pth);
 
-    client_config* c_conf_f = new client_config();
-    // memset(c_conf_f,0,sizeof(client_config)); // TODO: decide if this is needed.
-    
-    addrinfo hints,*res;
-    memset(&hints, 0, sizeof hints);
-    hints.ai_family = c_conf.n_conf.addr_family;
-    hints.ai_socktype = SOCK_STREAM;
-
-    if(getaddrinfo(c_conf.n_conf.host_ip.c_str(),c_conf.n_conf.host_port.c_str(),&hints,&res) == 0){
-        // copy data out
-        socklen_t s_len = res->ai_addrlen;
-        memcpy((void*)&(c_conf_f->n_conf.host_port),(void*)res->ai_addr,s_len); // copy address here
-    }
-    else{
-        // ABORT TRANSACTION
-        std::cout << "[ERROR] Abort Config Processing Transaction\n"; 
-        return NULL;
+    // get CLIENT configs
+    auto client_cnf = tbl["client"].as_table();
+    if (client_cnf) {
+        // if it exists, use it later
     }
 
-    std::cout << "[LOG] Generated n_conf\n";
+    // get RTU configs
+    auto rtus = tbl["rtu"].as_array();
+    if (rtus) {
+        for (const auto &i : *rtus) {
+            if (const auto *rtu_tbl = i.as_table()) {
+                std::string ip_addr = (*rtu_tbl)["ip_addr"].value_or("127.0.0.1");
+                int port = (*rtu_tbl)["port"].value_or(2404);
+                uint k = (*rtu_tbl)["k"].value_or(12);
+                uint w = (*rtu_tbl)["w"].value_or(8);
+                uint t1 = (*rtu_tbl)["t1"].value_or(15);
+                uint t2 = (*rtu_tbl)["t2"].value_or(10);
+                uint t3 = (*rtu_tbl)["t3"].value_or(20);
 
-    // copy the p_conf because it is identical (only protocol related data)
-    memcpy((void*)&c_conf_f->p_conf,(void*)&c_conf.p_conf, sizeof(protocol_config));
+                uint8_t ioa_size = (*rtu_tbl)["asdu"]["ioa_sz"].value_or(3);
+                uint8_t cot_size = (*rtu_tbl)["asdu"]["cot_sz"].value_or(2);
+                uint8_t ca_size = (*rtu_tbl)["asdu"]["ca_sz"].value_or(2);
+                uint8_t vsq_size = (*rtu_tbl)["asdu"]["vsq_sz"].value_or(1);
+                uint8_t tid_size = (*rtu_tbl)["asdu"]["tid_sz"].value_or(1);
 
-    std::cout << "[LOG] Generated p_conf\n";
-    // probably freeaddrinfo here
-
-    // process each RTU configuration
-    c_conf_f->rtus = {};
-    
-    for(int i = 0;i < c_conf.rtus.size();i++){
-        addrinfo hints_rtu,*res_sock;
-        //hints_rtu = 
-        memset(&hints_rtu,0,sizeof hints_rtu);
-        // getaddrinfo(c_conf.rtus[i].host_ip,);
-        hints_rtu.ai_family = c_conf.rtus[i].addr_family;
-        hints_rtu.ai_socktype = SOCK_STREAM;
-
-        if(getaddrinfo(c_conf.rtus[i].host_ip.c_str(), c_conf.rtus[i].host_port.c_str(),&hints_rtu,&res_sock) == 0){
-            c_conf_f->rtus.push_back({});
-            c_conf_f->rtus[i].ca = c_conf.rtus[i].ca;
-            c_conf_f->rtus[i].name = c_conf.rtus[i].name;
-            
-            c_conf_f->rtus[i].rtu_pt.assign(c_conf.rtus[i].rtu_pt.begin(),c_conf.rtus[i].rtu_pt.end());
-
-            socklen_t s_len = res_sock->ai_addrlen;
-            memcpy((void *)&c_conf_f->rtus[i].ip_port,(void *)res_sock->ai_addr,s_len);
+                rtu_config rfc = {ip_addr,
+                                  port,
+                                  {k, w, t1, t2, t3},
+                                  {ioa_size, cot_size, ca_size, vsq_size, tid_size}};
+                r_config.push_back(rfc);
+            }
         }
-        else{
-            // RTU_i skipped
-            std::cout << "[ERROR] Abort Config Processing Transaction --  RTU Processing\n"; 
-        }
-
-        freeaddrinfo(res_sock);
     }
-
-    std::cout << "[LOG] Generated rtu_conf\n";
-    
-    freeaddrinfo(res);
-    std::cout << "[LOG] Generated c_conf_f\n";
-    
-    return c_conf_f;
-    //c_conf_f.n_conf.host_port
-    /*
-    std::string pretty_json;
-    auto error = glz::write<glz::opts{.prettify = true}>(c_conf, pretty_json);
-    std::cout << pretty_json << "\n";
-    */
 }

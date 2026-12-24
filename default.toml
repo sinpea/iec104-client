@@ -1,0 +1,15 @@
+[[rtu]]
+ip_addr = "127.0.0.1" # Change to the Test Harness machine's IP if running remotely
+port = 2404
+k = 12
+w = 8
+t1 = 15
+t2 = 10
+t3 = 20
+
+[rtu.asdu]
+ioa_sz = 3
+cot_sz = 2
+ca_sz = 2
+vsq_sz = 1
+tid_sz = 1
