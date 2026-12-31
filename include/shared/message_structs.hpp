@@ -36,6 +36,7 @@ struct MessageQueueData {
     asdu_config asdu_conf = {};  // only sent by the command to the parser.
 };
 
+
 // describe all methods that maybe needed for this
 std::unique_ptr<MessageQueueData> init_instance_ptr();
 uint64_t get_unix_time();

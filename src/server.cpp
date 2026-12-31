@@ -21,18 +21,19 @@
 #include <mutex>
 #include <string>
 
+#include "asdu.hpp"
 #include "definitions.hpp"
 #include "manage-configuration.hpp"
 #include "managed_states.hpp"
 #include "message_struct_server.hpp"
 #include "message_structs.hpp"
-
+#include "handler_message.hpp"
 
 std::unordered_map<std::string, std::unique_ptr<std::atomic<bool>>> run_handlers;
 std::unordered_map<
     std::string,
     std::unique_ptr<boost::lockfree::spsc_queue<
-        MessageQueueData, boost::lockfree::capacity<Definitions::lockfree_queue_size>>>>
+        HandlerMessageData, boost::lockfree::capacity<Definitions::lockfree_queue_size>>>>
     run_queues;
 
     
@@ -69,15 +70,17 @@ void notify_handlers(std::unique_ptr<MessageQueueData> mq_dt) {
 
     // now once we get the message, we notify the handler
     // extract the type and set respective handler to true
-
     // GI
-    if (mq_dt.get()->data[0] == IEC104::TypeIDs::C_IC_NA_1) {
+    HandlerMessageData hm_dt = {};
+    parse_asdu(*mq_dt,rtu_c,rtu_id_to_idx,hm_dt.info_obj,hm_dt.asdu);
+    
+    if (hm_dt.asdu.type_id == IEC104::TypeIDs::C_IC_NA_1) {
         // Interrogation Command Data
-
-    } else if ((mq_dt.get()->data[0] == IEC104::TypeIDs::M_SP_NA_1 ||
-                mq_dt.get()->data[0] == IEC104::TypeIDs::M_DP_NA_1) &&
-               (true /*put condition for COT extraction here */)) {
-        // single point data |
+    } else if ((hm_dt.asdu.type_id == IEC104::TypeIDs::M_SP_NA_1 ||
+                hm_dt.asdu.type_id == IEC104::TypeIDs::M_DP_NA_1) &&
+               (hm_dt.asdu.cot == IEC104::COT::INTERROGATED_BY_STATION /*put condition for COT extraction here */)) {
+        // single point data | double point data
+        
     }
 };
 
@@ -154,7 +157,7 @@ void handle_gi(crow::websocket::connection &conn, std::string id_ = "gi_69696969
         std::lock_guard<std::mutex> lock(q_mtx);
         run_handlers[id_] = std::make_unique<std::atomic<bool>>(false);
         run_queues[id_] = std::make_unique<boost::lockfree::spsc_queue<
-            MessageQueueData, boost::lockfree::capacity<Definitions::lockfree_queue_size>>>();
+            HandlerMessageData, boost::lockfree::capacity<Definitions::lockfree_queue_size>>>();
     }
     // SEND GI HERE
 
@@ -215,7 +218,7 @@ void handle_gi(crow::websocket::connection &conn, std::string id_ = "gi_69696969
         }
 
         // there is something finally -- consume all elements.
-        run_queues[id_].get()->consume_all([&](MessageQueueData &msg) {
+        run_queues[id_].get()->consume_all([&](HandlerMessageData &msg) {
             // check messages here, update states and send message
             // extract different things now
             // write extraction script and cases here -> also write the command sending logic here.
