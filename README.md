@@ -125,6 +125,9 @@ This project is an early prototype. Completed and planned items:
 - [ ] Implement general interrogation command helper (`craft_and_send_gi_act`).
 - [ ] Add graceful `STOPDT` handling, automatic reconnection logic, and clean message queue teardown on exit.
 - [ ] Use `[client]` config table and configured ASDU field sizes (`ioa_sz`, `cot_sz`, `ca_sz`, `vsq_sz`, `tid_sz`) in frame handling.
+- [ ] Under GI implementation in server, set up schema to send back message to the frontend application.
+- [x] Write a few ASDU parser methods.
+- [ ] Setup a new Messaging struct to pass messages to the "handlers" 
 
 ## License
 

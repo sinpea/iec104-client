@@ -50,12 +50,11 @@ int main(int argc, char* argv[]) {
     // create message queues for sending message to client backend and frontend
     {
         boost::interprocess::message_queue mq_tway(
-            boost::interprocess::open_or_create,b_end_server_mq_id.c_str(), Definitions::max_messages,
-            sizeof(MessageQueueData));
+            boost::interprocess::open_or_create, b_end_server_mq_id.c_str(),
+            Definitions::max_messages, sizeof(MessageQueueData));
     }
     boost::system::error_code ec;
     for (auto i : rtu_c) {
-        
         // create a message queue for each connection so that we can cleanly work
         // later change it to something smaller
         std::string con_identifier =
@@ -84,9 +83,9 @@ int main(int argc, char* argv[]) {
 
         workers.emplace_back([i, con_identifier, b_end_server_mq_id](std::stop_token st) {
             boost::asio::io_context io_c;
-            Connection con(i.ip_addr, i.port, io_c, con_identifier, b_end_server_mq_id,
-                           i.pconfig.k, i.pconfig.w, i.pconfig.t_ack,
-                           i.pconfig.t_delayed_ack, i.pconfig.t_idle_conn_test);
+            Connection con(i.ip_addr, i.port, io_c, con_identifier, b_end_server_mq_id, i.pconfig.k,
+                           i.pconfig.w, i.pconfig.t_ack, i.pconfig.t_delayed_ack,
+                           i.pconfig.t_idle_conn_test);
 
             while (!st.stop_requested()) {
                 con.single_loop();
@@ -97,6 +96,15 @@ int main(int argc, char* argv[]) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
         });
+    }
+
+    {
+        MessageQueueData send_dat = {};
+        boost::interprocess::message_queue mq_tway(boost::interprocess::open_only,
+                                                   b_end_server_mq_id.c_str());
+        mq_tway.send(&send_dat,sizeof(send_dat),1);
+
+        // allow server to start doing stuff
     }
 
     for (auto& worker : workers) {

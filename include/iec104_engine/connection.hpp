@@ -545,26 +545,6 @@ class Connection {
         });
     }
 
-    void manage_timer_init() {
-        // handle t1
-        // handle_t1_timeout();
-
-        // t2.expires_after(std::chrono::seconds(t2_time));
-        /* t2.async_wait([this, alive = is_alive_](const boost::system::error_code &ec) {
-            if (!*alive) {
-                return;
-            }
-
-            if (!ec) {
-                craft_and_send_s_frame();
-            } else {
-                if (ec == boost::asio::error::operation_aborted) {
-                    // send s frame and start new timer
-                }
-            }
-            });*/
-    }
-
     void single_loop() {
         if ((connection_state & 0x01U) == 0) {
             // STARTDT-act not sent
@@ -633,6 +613,8 @@ class Connection {
                         }
                     }
                 }
+
+                delete[] mdat;
             }
         }
 

@@ -10,6 +10,8 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 find_package(Boost REQUIRED CONFIG)
 find_package(Threads REQUIRED)
+find_package(Crow REQUIRED)
+
 
 
 add_executable(iec104
@@ -21,6 +23,7 @@ add_executable(iec104
 add_executable(server
     src/server.cpp
     src/message_structs.cpp
+    src/asdu.cpp
 )
 
 target_include_directories(iec104 PRIVATE
@@ -30,6 +33,7 @@ target_include_directories(iec104 PRIVATE
 
 target_include_directories(server PRIVATE
     ${PROJECT_SOURCE_DIR}/include/shared
+    ${PROJECT_SOURCE_DIR}/include/server
 )
 
 include(FetchContent)
@@ -52,6 +56,7 @@ target_link_libraries(server PRIVATE
     tomlplusplus::tomlplusplus
     Boost::headers
     Threads::Threads
+    Crow::Crow
 )
 
 if(UNIX AND NOT APPLE)

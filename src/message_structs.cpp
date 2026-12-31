@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <boost/container_hash/hash.hpp>
 #include <boost/asio/ip/address.hpp>
+#include <memory>
 
 uint64_t get_unix_time(){
     auto now = std::chrono::system_clock::now();
@@ -27,4 +28,8 @@ uint32_t generate_connection_id(std::string_view ip_str, boost::system::error_co
     return static_cast<uint32_t>(full_hash ^ (full_hash >> 32));
 }
 
+std::unique_ptr<MessageQueueData> init_instance_ptr(){
+    // initialize a blank
+    return std::make_unique<MessageQueueData>();
+}
 // Usage:
