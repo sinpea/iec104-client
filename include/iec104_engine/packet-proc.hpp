@@ -9,6 +9,7 @@ enum class FrameType {
     INVALID
 };
 
+#pragma pack(push,1)
 struct APCI {
     uint8_t start;
     uint8_t length;
@@ -28,6 +29,7 @@ struct APCI_U {
     uint8_t control1;
     unsigned char control_zeros[3];
 };
+#pragma pack(pop)
 
 namespace BUFFER_DAT_IEC104 {
 

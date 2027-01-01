@@ -101,6 +101,7 @@ class Connection {
           t3_time(t3_),
           k(k_),
           w(w_),
+          un_ack_count(0),
           is_alive_(std::make_shared<std::atomic<bool>>(true)),
           init_(std::make_shared<std::atomic<bool>>(true)),
           is_reading_(std::make_shared<std::atomic<bool>>(false)){};
@@ -174,10 +175,12 @@ class Connection {
         {
             std::lock_guard<std::mutex> lock_s(mtx_ssn);
             std::lock_guard<std::mutex> lock_r(mtx_rsn);
+            std::lock_guard<std::mutex> lock_u(mtx_unacked);
             ssn = 0;
             rsn = 0;
             updt_s = 0;
             updt_r = 0;
+            un_ack_count = 0;
         }
 
         connection_state = 0x00U;
@@ -190,38 +193,47 @@ class Connection {
         }
     }
 
+    void increment_un_acked() {
+        std::lock_guard<std::mutex> lock(mtx_unacked);
+        un_ack_count++;
+    }
+
+    void decrement_un_acked() {
+        std::lock_guard<std::mutex> lock(mtx_unacked);
+        un_ack_count--;
+    }
+
     void read_buffer() {
         if (!sock.is_open()) {
             is_reading_->store(false);
             return;
         }
         is_reading_->store(true);
-        sock.async_read_some(boost::asio::buffer(buf_),
-                             [this, alive = is_alive_](boost::system::error_code ec,
-                                                       std::size_t bytes) {
-                                 if (!*alive) {
-                                     return;
-                                 }
-                                 if (!ec) {
-                                     for (std::size_t i = 0; i < bytes; i++) {
-                                         read_q.push(buf_[i]);
-                                     }
-                                 } else if (ec == boost::asio::error::would_block ||
-                                            ec == boost::asio::error::try_again) {
-                                     is_reading_->store(false);
-                                     return;
-                                 } else if (ec == boost::asio::error::operation_aborted) {
-                                     is_reading_->store(false);
-                                     return;
-                                 } else {
-                                     std::cerr << "[ERROR] Socket read failed: " << ec.message()
-                                               << "\n";
-                                     is_reading_->store(false);
-                                     close_connection(!stopped_);
-                                     return;
-                                 }
-                                 read_buffer();
-                             });
+        sock.async_read_some(
+            boost::asio::buffer(buf_),
+            [this, alive = is_alive_](boost::system::error_code ec, std::size_t bytes) {
+                if (!*alive) {
+                    return;
+                }
+                if (!ec) {
+                    for (std::size_t i = 0; i < bytes; i++) {
+                        read_q.push(buf_[i]);
+                    }
+                } else if (ec == boost::asio::error::would_block ||
+                           ec == boost::asio::error::try_again) {
+                    is_reading_->store(false);
+                    return;
+                } else if (ec == boost::asio::error::operation_aborted) {
+                    is_reading_->store(false);
+                    return;
+                } else {
+                    std::cerr << "[ERROR] Socket read failed: " << ec.message() << "\n";
+                    is_reading_->store(false);
+                    close_connection(!stopped_);
+                    return;
+                }
+                read_buffer();
+            });
     }
 
     void flush_write_buffer() {
@@ -366,7 +378,7 @@ class Connection {
 
             if (len > 4) {
                 // I-Frame
-                apci_parse_state = 0x01U;  // apci_parse_state | 0x01U
+                
                 active_apci.start = '\x68';
                 active_apci.length = len;
                 memcpy(active_apci.control, ctrl, 4 * sizeof(uint8_t));
@@ -374,9 +386,12 @@ class Connection {
                 // check for piggy backing
 
                 bool sync_ok = false;
+                bool all_i_frame_ack_ = true;
                 {
+                    // these three are in a very scary position
                     std::lock_guard<std::mutex> lock(mtx_ssn);
                     std::lock_guard<std::mutex> lock2(mtx_rsn);
+                    std::lock_guard<std::mutex> lock3(mtx_unacked);
 
                     // CHECK THIS LATER
                     uint16_t n_s = (ctrl[1] << 7) + (ctrl[0] >> 1);
@@ -384,18 +399,29 @@ class Connection {
 
                     // if (n_r <= (ssn & 0x7FFFU) && n_r >= updt_s && n_s <= (rsn & 0x7FFFU) && n_s
                     // >= updt_r) {
+                    if (n_s != rsn) {
+                        
+                    } else {
+                        if (((n_r - updt_s) & 0x7FFFU) <= ((ssn - updt_s) & 0x7FFFU)) {
+                            // successful communication.
+                            // updt_r = n_r;
+                            sync_ok = true;
+                            all_i_frame_ack_ = (ssn == n_r);
+                            uint16_t delta = (n_r - updt_s) & 0x7FFFU; // no. of packets that got validated
+                            
+                            updt_s = n_r;
+                            
+                            un_ack_count = un_ack_count - delta; // delta is always smaller than un_ack_count
+                            
+                            // okay sync worked.
+                            // restart timer
+                            // 
+                            rsn = (rsn + 1) & 0x7FFFU;
+                            apci_parse_state = 0x01U;  // apci_parse_state | 0x01U
+                        }
 
-                    if (((n_r - updt_s) & 0x7FFFU) <= ((ssn - updt_s) & 0x7FFFU)) {
-                        // successful communication.
-                        // updt_r = n_r;
-                        sync_ok = true;
-
-                        updt_s = n_r;
-                        // okay sync worked.
-                        // restart timer
+                        
                     }
-
-                    rsn = (rsn + 1) & 0x7FFFU;
                 }
 
                 if (!sync_ok) {
@@ -404,6 +430,11 @@ class Connection {
                 } else {
                     // restart the timer on t1.
                     t1.cancel();
+
+                    if (!all_i_frame_ack_) {
+                        handle_t1_timeout();
+                    }
+
                     t3.cancel();
                     handle_t3_timeout();
                     if (!t2_running_) {
@@ -438,12 +469,22 @@ class Connection {
                     } else if (ctrl[0] == '\x43') {
                         // test-act received
                         craft_and_send_testfrcon();
-                        t1.cancel();
+                        // t1.cancel();
+                        // handle_t1_timeout();
                         t3.cancel();
                         handle_t3_timeout();
                     } else if (ctrl[0] == (uint8_t)'\x83') {
                         // test-con received
-                        t1.cancel();
+                        decrement_un_acked();
+
+                        {
+                            std::lock_guard<std::mutex> lock(mtx_unacked);
+                            if (un_ack_count == 0) {
+                                t1.cancel();
+                            }
+                        }
+
+                        // need to know if there are some unacked packets remaining
                         t3.cancel();
                         handle_t3_timeout();
                     }
@@ -453,18 +494,29 @@ class Connection {
                     // UPDATE THE COUNTS
 
                     bool sync_ok = false;
+                    bool cancel_t1 = false;
                     {
-                        std::lock_guard<std::mutex> lock(mtx_ssn);
+                        std::lock_guard<std::mutex> lock_s(mtx_ssn);
+                        std::lock_guard<std::mutex> lock_u(mtx_unacked);
                         uint16_t n_r = (ctrl[3] << 7) + (ctrl[2] >> 1);
-                        if (n_r <= (ssn & 0x7FFFU)) {
+
+                        //if (n_r <= (ssn & 0x7FFFU)) {
+                        if(((n_r - updt_s) & 0x7FFFU) <= ((ssn - updt_s) & 0x7FFFU)){
                             // successful communication.
-                            updt_s = n_r;
                             sync_ok = true;
+
+                            // Fix this part
+                            uint16_t delta = (n_r - updt_s) & 0x7FFFU;
+                            updt_s = n_r;
+                            un_ack_count = un_ack_count - delta; // delta is always smaller than un_ack_count
+                            cancel_t1 = (ssn == updt_s);
                         }
                     }
 
                     if (sync_ok) {
-                        t1.cancel();
+                        if(cancel_t1){
+                            t1.cancel();
+                        }
                         // handle_t1_timeout();
                         t3.cancel();
                         handle_t3_timeout();
@@ -508,24 +560,26 @@ class Connection {
     }
 
     void craft_and_send_testfract() {
-        std::lock_guard<std::mutex> lock(mtx_rsn);
-        uint8_t buf[] = {0x68, 0x04, 0x43, 0x00, 0x00, 0x00};
+        // std::lock_guard<std::mutex> lock(mtx_rsn);
 
-        send_write_buffer((unsigned char *)buf, 6);
+        send_write_buffer(BUFFER_DAT_IEC104::testfr_act, 6);
         flush_write_buffer();
+
+        increment_un_acked();
     }
 
     void craft_and_send_testfrcon() {
-        std::lock_guard<std::mutex> lock(mtx_rsn);
-        uint8_t buf[] = {0x68, 0x04, 0x83, 0x00, 0x00, 0x00};
+        // std::lock_guard<std::mutex> lock(mtx_rsn);
 
-        send_write_buffer((unsigned char *)buf, 6);
+        send_write_buffer(BUFFER_DAT_IEC104::testfr_con, 6);
         flush_write_buffer();
     }
 
     void craft_and_send_stopdt_act() {
         send_write_buffer(BUFFER_DAT_IEC104::stopdt_act, 6);
         flush_write_buffer();
+
+        increment_un_acked();
     }
 
     void craft_and_send_stopdt_con() {
@@ -543,10 +597,12 @@ class Connection {
         uint16_t iframe_n_s;
         uint16_t iframe_n_r;
         {
-            std::lock_guard<std::mutex> lock(mtx_ssn);
+            std::lock_guard<std::mutex> lock_s(mtx_ssn);
             iframe_n_s = ((ssn & 0x7FFFU) << 1);
             ssn = (ssn + 1) & 0x7FFFU;
         }
+
+        increment_un_acked();
 
         {
             std::lock_guard<std::mutex> lock(mtx_rsn);
@@ -577,17 +633,15 @@ class Connection {
         delete apci;
     }
 
-    void craft_and_send_gi_act() {}
-
     void handle_t1_timeout() {
         t1_running_ = true;
+        uint64_t gen = ++t1_gen_;
         t1.expires_after(std::chrono::seconds(t1_time));
-        t1.async_wait([this, alive = is_alive_, init = init_](const boost::system::error_code &ec) {
-            t1_running_ = false;
-            if (!*alive) {
+        t1.async_wait([this, alive = is_alive_, init = init_,gen](const boost::system::error_code &ec) {
+            if (!*alive || gen != t1_gen_) {
                 return;
             }
-
+            t1_running_ = false;
             if (!ec) {
                 // close connection.
                 std::cout << "[ERROR] T1 expired\n";
@@ -603,13 +657,13 @@ class Connection {
 
     void handle_t2_timeout() {
         t2_running_ = true;
+        uint64_t gen = ++t2_gen_;
         t2.expires_after(std::chrono::seconds(t2_time));
-        t2.async_wait([this, alive = is_alive_, init = init_](const boost::system::error_code &ec) {
-            t2_running_ = false;
-            if (!*alive) {
+        t2.async_wait([this, alive = is_alive_, init = init_,gen](const boost::system::error_code &ec) {
+            if (!*alive || gen != t2_gen_) {
                 return;
             }
-
+            t2_running_ = false;
             if (!ec) {
                 craft_and_send_s_frame();
                 // handle_t1_timeout();
@@ -622,7 +676,7 @@ class Connection {
         });
     }
 
-    void handle_t3_timeout() {
+    void handle_t3_timeout(bool all_i_frame_acked_ = false) {
         t3.expires_after(std::chrono::seconds(t3_time));
         t3.async_wait([this, alive = is_alive_](const boost::system::error_code &ec) {
             if (!*alive) {
@@ -634,6 +688,7 @@ class Connection {
                 // send TESTFR-act
                 // set a status bit saying it is waiting for TESTFR timeout.
                 craft_and_send_testfract();
+                // check if unacked I-Frames exist
                 t1.cancel();
                 handle_t1_timeout();
             } else {
@@ -741,11 +796,18 @@ class Connection {
     bool t2_running_ = false;
     bool t1_running_ = false;
     bool stopped_ = false;
+    
+    uint64_t t1_gen_ = 0;
+    uint64_t t2_gen_ = 0;
+    
     std::chrono::steady_clock::time_point next_reconnect_time_{};
 
     std::mutex mtx_rsn;
     std::mutex mtx_ssn;
     std::mutex mtx_wrq;  // write deque mutex
+    std::mutex mtx_unacked;
+
+    std::uint32_t un_ack_count;
 
     // boolean - is_alive
     std::shared_ptr<std::atomic<bool>> is_alive_;
