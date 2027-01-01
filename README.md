@@ -4,6 +4,8 @@ A lightweight, work-in-progress **IEC 60870-5-104 (IEC 104)** multi-RTU TCP clie
 
 It loads RTU configurations from a TOML file, spawns a worker thread per RTU in the IEC 104 engine, manages TCP connections, APCI framing (`I`, `S`, and `U` frames), sequence number tracking, and IEC 104 link timers (`t1`, `t2`, `t3`), bridges ASDU payloads and link events over POSIX/Boost interprocess message queues to a Crow HTTP/WebSocket backend, and streams parsed ASDUs and connection status to a browser UI.
 
+![Client Screenshot](./assets/current_screenshot.png)
+
 ## Architecture & Workflow
 
 ```text
