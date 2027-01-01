@@ -446,6 +446,10 @@ int main(int argc, char *argv[]) {
                     std::thread([&conn, conn_id]() { handle_gi(&conn, conn_id); }).detach();
                     break;
                 }
+                case MessageTypeWebSocket::SEL_EXEC: {
+                    // add select, exec support later
+                    break;
+                }
                 default:
                     std::cout << "[Error] Invalid Message type from client : "
                               << conn.get_remote_ip() << "\n";

@@ -5,6 +5,7 @@
 
 enum class MessageTypeWebSocket : uint8_t {
     SEND_ASDU,
+    SEL_EXEC,
     RECV_ASDU,
     SEND_GI,
     CONN_UP,
