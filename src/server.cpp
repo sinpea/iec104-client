@@ -23,11 +23,11 @@
 
 #include "asdu.hpp"
 #include "definitions.hpp"
+#include "handler_message.hpp"
 #include "manage-configuration.hpp"
 #include "managed_states.hpp"
 #include "message_struct_server.hpp"
 #include "message_structs.hpp"
-#include "handler_message.hpp"
 
 std::unordered_map<std::string, std::unique_ptr<std::atomic<bool>>> run_handlers;
 std::unordered_map<
@@ -36,14 +36,11 @@ std::unordered_map<
         HandlerMessageData, boost::lockfree::capacity<Definitions::lockfree_queue_size>>>>
     run_queues;
 
-    
 std::mutex q_mtx;
 // maps from string ID to each handler
 
-
 std::vector<rtu_config> rtu_c = {};
 std::unordered_map<std::uint32_t, int> rtu_id_to_idx;
-
 
 void cleanup_stale_queues(const std::string &prefix = "iec_") {
     namespace fs = std::filesystem;
@@ -72,15 +69,44 @@ void notify_handlers(std::unique_ptr<MessageQueueData> mq_dt) {
     // extract the type and set respective handler to true
     // GI
     HandlerMessageData hm_dt = {};
-    parse_asdu(*mq_dt,rtu_c,rtu_id_to_idx,hm_dt.info_obj,hm_dt.asdu);
-    
+    parse_asdu(*mq_dt, rtu_c, rtu_id_to_idx, hm_dt.info_obj, hm_dt.asdu);
+    hm_dt.connection_id = mq_dt.get()->connection_id;
+
     if (hm_dt.asdu.type_id == IEC104::TypeIDs::C_IC_NA_1) {
         // Interrogation Command Data
+        std::string td = "gi";
+        std::string id = generate_work_id(td, hm_dt.connection_id);
+
+        {
+            std::lock_guard<std::mutex> lock(q_mtx);
+            if (run_queues.find(id) != run_queues.end() &&
+                run_handlers.find(id) != run_handlers.end()) {
+                // found
+                if (run_queues[id]->write_available() > 0) {
+                    run_queues[id]->push(std::move(hm_dt));
+                    run_handlers[id]->store(true);
+                }
+            }
+        }
     } else if ((hm_dt.asdu.type_id == IEC104::TypeIDs::M_SP_NA_1 ||
                 hm_dt.asdu.type_id == IEC104::TypeIDs::M_DP_NA_1) &&
-               (hm_dt.asdu.cot == IEC104::COT::INTERROGATED_BY_STATION /*put condition for COT extraction here */)) {
+               (hm_dt.asdu.cot == IEC104::COT::INTERROGATED_BY_STATION)) {
         // single point data | double point data
-        
+
+        std::string td = "gi";
+        std::string id = generate_work_id(td, hm_dt.connection_id);
+
+        {
+            std::lock_guard<std::mutex> lock(q_mtx);
+            if (run_queues.find(id) != run_queues.end() &&
+                run_handlers.find(id) != run_handlers.end()) {
+                // found
+                if (run_queues[id]->write_available() > 0) {
+                    run_queues[id]->push(std::move(hm_dt));
+                    run_handlers[id]->store(true);
+                }
+            }
+        }
     }
 };
 
@@ -223,6 +249,18 @@ void handle_gi(crow::websocket::connection &conn, std::string id_ = "gi_69696969
             // extract different things now
             // write extraction script and cases here -> also write the command sending logic here.
             // update stuff too.
+            if(msg.asdu.type_id == IEC104::TypeIDs::C_IC_NA_1){
+                if(gi_state == GI_STATES::GI_SENT && msg.asdu.cot == IEC104::COT::ACTIVATION_CON){
+                    gi_state = GI_STATES::GI_ACKED;
+                }
+                else if(gi_state == GI_STATES::GI_ACKED && msg.asdu.cot == IEC104::COT::ACTIVATION_TERM){
+                    gi_state = GI_STATES::GI_TERM;
+                }
+            }
+
+            else{
+                // send message to host
+            }
         });
 
         {
@@ -249,18 +287,18 @@ int main(int argc, char *argv[]) {
     // setup the different handler vectors.
     std::string config_file = (argc > 1) ? argv[1] : "default.toml";
     std::string b_end_server_mq_id = "iec_server_default_in";
-    
 
     get_config(config_file,
-               rtu_c);  // for now we get config like this | later, we will set up a route to provide custom configs.
+               rtu_c);  // for now we get config like this | later, we will set up a route to
+                        // provide custom configs.
 
-    for(int i = 0;i < rtu_c.size();i++){
+    for (int i = 0; i < rtu_c.size(); i++) {
         boost::system::error_code ec;
-        rtu_id_to_idx[generate_connection_id(rtu_c[i].ip_addr, ec)] = i; 
+        rtu_id_to_idx[generate_connection_id(rtu_c[i].ip_addr, ec)] = i;
     }
-    
+
     // create a mapping from rtu_c name to its respective string
-    
+
     pid_t pid = fork();
     if (pid == -1) {
         std::cout << "[ERROR] Main process could not be started\n";
