@@ -397,8 +397,6 @@ class Connection {
                     uint16_t n_s = (ctrl[1] << 7) + (ctrl[0] >> 1);
                     uint16_t n_r = (ctrl[3] << 7) + (ctrl[2] >> 1);
 
-                    // if (n_r <= (ssn & 0x7FFFU) && n_r >= updt_s && n_s <= (rsn & 0x7FFFU) && n_s
-                    // >= updt_r) {
                     if (n_s != rsn) {
                         
                     } else {
@@ -419,20 +417,25 @@ class Connection {
                             rsn = (rsn + 1) & 0x7FFFU;
                             apci_parse_state = 0x01U;  // apci_parse_state | 0x01U
                         }
-
-                        
                     }
                 }
 
                 if (!sync_ok) {
                     std::cout << "[ERROR] Synchronization error\n";
+                    read_q.consume_all([](const auto&) {}); // Clear it all out
                     notify_ui_event(MessageType::PROT_ERR);
+                    close_connection(true);
+                    return;
                 } else {
                     // restart the timer on t1.
-                    t1.cancel();
-
+                    
                     if (!all_i_frame_ack_) {
+                        t1.cancel();
                         handle_t1_timeout();
+                    }
+                    else{
+                        t1.cancel();
+                        t1_running_ = false;
                     }
 
                     t3.cancel();
@@ -450,6 +453,7 @@ class Connection {
                         // STARTDT-CON is received
                         connection_state = connection_state | 0x02U;
                         t1.cancel();
+                        t1_running_ = false;
                         handle_t3_timeout();
                         notify_ui_event(MessageType::CONN_UP);
 
@@ -481,6 +485,7 @@ class Connection {
                             std::lock_guard<std::mutex> lock(mtx_unacked);
                             if (un_ack_count == 0) {
                                 t1.cancel();
+                                t1_running_ = false;
                             }
                         }
 
@@ -494,7 +499,6 @@ class Connection {
                     // UPDATE THE COUNTS
 
                     bool sync_ok = false;
-                    bool cancel_t1 = false;
                     {
                         std::lock_guard<std::mutex> lock_s(mtx_ssn);
                         std::lock_guard<std::mutex> lock_u(mtx_unacked);
@@ -509,13 +513,17 @@ class Connection {
                             uint16_t delta = (n_r - updt_s) & 0x7FFFU;
                             updt_s = n_r;
                             un_ack_count = un_ack_count - delta; // delta is always smaller than un_ack_count
-                            cancel_t1 = (ssn == updt_s);
                         }
                     }
 
                     if (sync_ok) {
-                        if(cancel_t1){
+                        if(un_ack_count == 0){
                             t1.cancel();
+                            // t1_running_ = false;
+                        }
+                        else{
+                            t1.cancel();
+                            handle_t1_timeout();
                         }
                         // handle_t1_timeout();
                         t3.cancel();

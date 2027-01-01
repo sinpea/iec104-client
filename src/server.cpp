@@ -451,7 +451,7 @@ int main(int argc, char *argv[]) {
                     break;
                 }
                 default:
-                    std::cout << "[Error] Invalid Message type from client : "
+                    std::cout << "[Error] Invalid Message type from client : " << (MessageTypeWebSocket::SEND_GI == dat.ms_type) << " "
                               << conn.get_remote_ip() << "\n";
                     break;
             }
