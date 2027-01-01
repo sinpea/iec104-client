@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>IEC 104 Monitor</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --border: #334155;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --green: #22c55e;
+      --red: #ef4444;
+      --amber: #f59e0b;
+      --blue: #3b82f6;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px;
+      font-family: system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+    }
+    h1 { margin: 0 0 8px; font-size: 1.5rem; }
+    .subtitle { color: var(--muted); margin-bottom: 24px; font-size: 0.9rem; }
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 20px;
+      max-width: 1100px;
+      margin: 0 auto;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 16px;
+    }
+    .card-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 12px;
+    }
+    .card h2 { margin: 0; font-size: 1.1rem; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
+    th, td {
+      text-align: left;
+      padding: 10px 8px;
+      border-bottom: 1px solid var(--border);
+    }
+    th { color: var(--muted); font-weight: 600; }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 9999px;
+      font-size: 0.75rem;
+      font-weight: 600;
+      background: var(--border);
+    }
+    .badge.CONNECTED { background: rgba(34, 197, 94, 0.2); color: var(--green); }
+    .badge.DISCONNECTED { background: rgba(239, 68, 68, 0.2); color: var(--red); }
+    .badge.CONNECTING { background: rgba(245, 158, 11, 0.2); color: var(--amber); }
+    button {
+      background: var(--blue);
+      color: white;
+      border: none;
+      padding: 6px 12px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 0.8rem;
+    }
+    button:hover { opacity: 0.9; }
+    input, select {
+      background: #020617;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 0.85rem;
+    }
+    .form-row {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    .form-row input {
+      flex: 1;
+      min-width: 240px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    #logs {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.82rem;
+      background: #020617;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 12px;
+      height: 320px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      line-height: 1.45;
+    }
+    .log-err { color: var(--red); }
+    .log-ok { color: var(--green); }
+    .log-info { color: var(--text); }
+  </style>
+</head>
+<body>
+  <div class="grid">
+    <div>
+      <h1>IEC 60870-5-104 Monitor</h1>
+      <div class="subtitle">
+        WebSocket: <span id="ws-status" class="badge">CONNECTING</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h2>Configured RTUs</h2>
+        <button onclick="loadRtus()">Refresh</button>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>IP Address</th>
+            <th>Port</th>
+            <th>Connection ID</th>
+            <th>Status</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody id="rtu-body">
+          <tr><td colspan="5" style="color: var(--muted)">Loading...</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h2>Send Custom ASDU</h2>
+      </div>
+      <div class="form-row">
+        <select id="custom-rtu"></select>
+        <input id="custom-hex" type="text" placeholder="Hex payload (e.g. 64 01 06 00 01 00 00 00 00 14)" />
+        <button onclick="sendCustomAsdu()">Send ASDU</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h2>Received Logs</h2>
+        <button onclick="document.getElementById('logs').innerHTML = ''">Clear</button>
+      </div>
+      <div id="logs"></div>
+    </div>
+  </div>
+
+  <script>
+    const MSG_TYPE = {
+      SEND_ASDU: 0,
+      RECV_ASDU: 1,
+      SEND_GI: 2,
+      CONN_UP: 3,
+      CONN_FAIL: 4,
+      PROT_ERR: 5,
+    };
+
+    const rtuMap = new Map();
+
+    function appendLog(text, cls = 'log-info') {
+      const logs = document.getElementById('logs');
+      const line = document.createElement('div');
+      line.className = cls;
+      const ts = new Date().toLocaleTimeString();
+      line.textContent = `[${ts}] ${text}`;
+      logs.appendChild(line);
+      logs.scrollTop = logs.scrollHeight;
+    }
+
+    function renderRtus() {
+      const tbody = document.getElementById('rtu-body');
+      const select = document.getElementById('custom-rtu');
+      const prevSelected = select.value;
+      select.innerHTML = '';
+
+      if (rtuMap.size === 0) {
+        tbody.innerHTML = '<tr><td colspan="5" style="color: var(--muted)">No RTUs configured.</td></tr>';
+        return;
+      }
+      tbody.innerHTML = '';
+      for (const rtu of rtuMap.values()) {
+        const tr = document.createElement('tr');
+        tr.innerHTML = `
+          <td>${rtu.ip_addr}</td>
+          <td>${rtu.port}</td>
+          <td>${rtu.connection_id}</td>
+          <td><span class="badge ${rtu.status}">${rtu.status}</span></td>
+          <td><button onclick="sendGI(${rtu.connection_id})">Send GI</button></td>
+        `;
+        tbody.appendChild(tr);
+
+        const opt = document.createElement('option');
+        opt.value = rtu.connection_id;
+        opt.textContent = `${rtu.ip_addr}:${rtu.port} (${rtu.connection_id})`;
+        select.appendChild(opt);
+      }
+      if (prevSelected && rtuMap.has(Number(prevSelected))) {
+        select.value = prevSelected;
+      }
+    }
+
+    async function loadRtus() {
+      try {
+        const res = await fetch('/api/rtus');
+        const data = await res.json();
+        rtuMap.clear();
+        for (const rtu of data.rtus || []) {
+          rtuMap.set(rtu.connection_id, rtu);
+        }
+        renderRtus();
+      } catch (err) {
+        appendLog(`Failed to fetch /api/rtus: ${err}`, 'log-err');
+      }
+    }
+
+    let ws;
+    function connectWs() {
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      ws = new WebSocket(`${proto}//${location.host}/ws`);
+      ws.binaryType = 'arraybuffer';
+
+      const wsBadge = document.getElementById('ws-status');
+
+      ws.onopen = () => {
+        wsBadge.textContent = 'CONNECTED';
+        wsBadge.className = 'badge CONNECTED';
+        appendLog('WebSocket connected to server', 'log-ok');
+      };
+
+      ws.onclose = () => {
+        wsBadge.textContent = 'DISCONNECTED';
+        wsBadge.className = 'badge DISCONNECTED';
+        appendLog('WebSocket disconnected. Reconnecting in 2s...', 'log-err');
+        setTimeout(connectWs, 2000);
+      };
+
+      ws.onmessage = (evt) => {
+        if (!(evt.data instanceof ArrayBuffer)) return;
+        const view = new DataView(evt.data);
+        if (view.byteLength < 5) return;
+
+        const type = view.getUint8(0);
+        const connId = view.getUint32(1, true);
+        const rtu = rtuMap.get(connId);
+        const label = rtu ? `${rtu.ip_addr}:${rtu.port} (${connId})` : `${connId}`;
+
+        if (type === MSG_TYPE.RECV_ASDU && view.byteLength >= 6) {
+          const len = view.getUint8(5);
+          const bytes = new Uint8Array(evt.data, 6, Math.min(len, view.byteLength - 6));
+          const hex = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join(' ');
+          appendLog(`ASDU [${label}] (${len} bytes): ${hex}`, 'log-info');
+        } else if (type === MSG_TYPE.CONN_UP) {
+          if (rtu) rtu.status = 'CONNECTED';
+          renderRtus();
+          appendLog(`CONN_UP [${label}]`, 'log-ok');
+        } else if (type === MSG_TYPE.CONN_FAIL) {
+          if (rtu) rtu.status = 'DISCONNECTED';
+          renderRtus();
+          appendLog(`CONN_FAIL [${label}]`, 'log-err');
+        } else if (type === MSG_TYPE.PROT_ERR) {
+          appendLog(`PROT_ERR [${label}]`, 'log-err');
+        }
+      };
+    }
+
+    function sendGI(connId) {
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        appendLog('WebSocket not connected', 'log-err');
+        return;
+      }
+      const buf = new ArrayBuffer(5);
+      const view = new DataView(buf);
+      view.setUint8(0, MSG_TYPE.SEND_GI);
+      view.setUint32(1, connId, true);
+      ws.send(buf);
+      appendLog(`Sent GI request to RTU ${connId}`, 'log-info');
+    }
+
+    function sendCustomAsdu() {
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        appendLog('WebSocket not connected', 'log-err');
+        return;
+      }
+      const connId = Number(document.getElementById('custom-rtu').value);
+      if (!connId) {
+        appendLog('No RTU selected', 'log-err');
+        return;
+      }
+
+      const raw = document.getElementById('custom-hex').value;
+      const cleaned = raw.replace(/0x/gi, '').replace(/[^0-9a-fA-F]/g, '');
+      if (cleaned.length === 0 || cleaned.length % 2 !== 0) {
+        appendLog('Invalid hex payload (must be non-empty and even number of hex digits)', 'log-err');
+        return;
+      }
+
+      const byteLen = cleaned.length / 2;
+      if (byteLen > 251) {
+        appendLog('ASDU payload exceeds max 251 bytes', 'log-err');
+        return;
+      }
+
+      const buf = new ArrayBuffer(5 + byteLen);
+      const view = new DataView(buf);
+      view.setUint8(0, MSG_TYPE.SEND_ASDU);
+      view.setUint32(1, connId, true);
+
+      const bytes = new Uint8Array(buf, 5);
+      for (let i = 0; i < byteLen; i++) {
+        bytes[i] = parseInt(cleaned.substr(i * 2, 2), 16);
+      }
+
+      ws.send(buf);
+      const hexFmt = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join(' ');
+      appendLog(`Sent custom ASDU to RTU ${connId} (${byteLen} bytes): ${hexFmt}`, 'log-info');
+    }
+
+    loadRtus().then(connectWs);
+  </script>
+</body>
+</html>

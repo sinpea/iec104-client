@@ -4,6 +4,7 @@
 #include <vector>
 #include <unordered_map>
 #include <cstddef> 
+#include "definitions.hpp"
 #include "manage-configuration.hpp"
 #include "message_structs.hpp"
 
@@ -104,3 +105,9 @@ bool iec_parse_asdu(const uint8_t* asdu, size_t asdu_len,
 
 void parse_asdu(MessageQueueData &mq_dt, std::vector<rtu_config> &rtu_c,
                 std::unordered_map<std::uint32_t, int> &id_idx_map, std::vector<iec104_info_obj_t> &out_obj,ASDU &asdu);
+
+std::vector<uint8_t> craft_gi_asdu(const asdu_config &cfg, uint16_t ca = 1,
+                                   uint8_t qoi = IEC104::QOI::STATION_GENERAL);
+bool is_gi_asdu(const ASDU &asdu);
+size_t serialize_info_obj(const ASDU &asdu, const iec104_info_obj_t &obj,
+                          uint8_t *out_buf, size_t max_len);

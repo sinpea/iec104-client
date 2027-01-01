@@ -23,6 +23,7 @@ add_executable(iec104
 add_executable(server
     src/server.cpp
     src/message_structs.cpp
+    src/manage-configuration.cpp
     src/asdu.cpp
 )
 

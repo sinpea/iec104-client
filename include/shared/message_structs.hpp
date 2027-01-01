@@ -19,11 +19,13 @@
  */
 enum class MessageType : uint8_t {
     UNKNOWN,
-    SEND_ASDU,  // Send ASDU
-    ASDU_RECV,  // ASDU received
-    CONN_FAIL,  // Connection Fail
-    CONN_UP,    // Connection Up
-    PROT_ERR,   // Protocol Error
+    SEND_ASDU,     // Send ASDU
+    ASDU_RECV,     // ASDU received
+    CONN_FAIL,     // Connection Fail
+    CONN_UP,       // Connection Up
+    PROT_ERR,      // Protocol Error
+    SEND_STOPDT,   // Send STOPDT and stop connection until SEND_STARTDT
+    SEND_STARTDT,  // Re-enable connection and send STARTDT
 };
 
 struct MessageQueueData {

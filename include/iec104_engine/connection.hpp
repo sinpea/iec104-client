@@ -115,13 +115,17 @@ class Connection {
 
     int initiate_conn() {
         boost::system::error_code ec;
+        if (sock.is_open()) {
+            sock.close(ec);
+        }
         auto addr = boost::asio::ip::make_address(addr_str, ec);
 
         if (!ec) {
             endpoint = boost::asio::ip::tcp::endpoint(addr, port_addr);
             try {
                 sock.connect(endpoint);
-            } catch (const boost::system::system_error &e) {
+            } catch (const boost::system::system_error &) {
+                sock.close(ec);
                 return 1;
             }
         } else {
@@ -131,10 +135,73 @@ class Connection {
         sock.non_blocking(true);
         return 0;
     }
+
+    void notify_ui_event(MessageType type) {
+        boost::system::error_code ec;
+        MessageQueueData dat{};
+        dat.message_type = type;
+        dat.timestamp_ns = get_unix_time();
+        dat.connection_id = generate_connection_id(addr_str, ec);
+        dat.length = 0;
+        ui_mq.send(&dat, sizeof(MessageQueueData), 1);
+    }
+
+    void close_connection(bool notify_fail) {
+        t1.cancel();
+        t2.cancel();
+        t3.cancel();
+        t1_running_ = false;
+        t2_running_ = false;
+
+        boost::system::error_code ec;
+        if (sock.is_open()) {
+            sock.shutdown(boost::asio::ip::tcp::socket::shutdown_both, ec);
+            sock.close(ec);
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(mtx_wrq);
+            write_q.clear();
+            is_writing = false;
+        }
+
+        while (!read_q.empty()) {
+            read_q.pop();
+        }
+        apci_parse_state = 0x00U;
+        active_apci = {};
+
+        {
+            std::lock_guard<std::mutex> lock_s(mtx_ssn);
+            std::lock_guard<std::mutex> lock_r(mtx_rsn);
+            ssn = 0;
+            rsn = 0;
+            updt_s = 0;
+            updt_r = 0;
+        }
+
+        connection_state = 0x00U;
+        is_reading_->store(false, std::memory_order_relaxed);
+        init_->store(true, std::memory_order_relaxed);
+        next_reconnect_time_ = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+
+        if (notify_fail) {
+            notify_ui_event(MessageType::CONN_FAIL);
+        }
+    }
+
     void read_buffer() {
+        if (!sock.is_open()) {
+            is_reading_->store(false);
+            return;
+        }
         is_reading_->store(true);
         sock.async_read_some(boost::asio::buffer(buf_),
-                             [this](boost::system::error_code ec, std::size_t bytes) {
+                             [this, alive = is_alive_](boost::system::error_code ec,
+                                                       std::size_t bytes) {
+                                 if (!*alive) {
+                                     return;
+                                 }
                                  if (!ec) {
                                      for (std::size_t i = 0; i < bytes; i++) {
                                          read_q.push(buf_[i]);
@@ -143,8 +210,14 @@ class Connection {
                                             ec == boost::asio::error::try_again) {
                                      is_reading_->store(false);
                                      return;
-                                 } else {
+                                 } else if (ec == boost::asio::error::operation_aborted) {
                                      is_reading_->store(false);
+                                     return;
+                                 } else {
+                                     std::cerr << "[ERROR] Socket read failed: " << ec.message()
+                                               << "\n";
+                                     is_reading_->store(false);
+                                     close_connection(!stopped_);
                                      return;
                                  }
                                  read_buffer();
@@ -171,26 +244,36 @@ class Connection {
         auto buf_s = boost::asio::buffer(buf, n_bytes);
         boost::asio::async_write(
             sock, buf_s,
-            [this, is_iframe](const boost::system::error_code &ec, std::size_t bytes_written) {
-                std::lock_guard<std::mutex> lock(mtx_wrq);
-                if (ec) {
-                    std::cerr << "Async write failed: " << ec.message() << "\n";
-                    write_q.clear();  // clear the write_q if error is encountered.
-                    is_writing = false;
+            [this, is_iframe, alive = is_alive_](const boost::system::error_code &ec,
+                                                  std::size_t bytes_written) {
+                if (!*alive) {
                     return;
-                } else {
-                    std::cout << "Sent " << bytes_written << " bytes.\n";
                 }
+                {
+                    std::unique_lock<std::mutex> lock(mtx_wrq);
+                    if (ec) {
+                        std::cerr << "Async write failed: " << ec.message() << "\n";
+                        write_q.clear();  // clear the write_q if error is encountered.
+                        is_writing = false;
+                        lock.unlock();
+                        if (ec != boost::asio::error::operation_aborted) {
+                            close_connection(!stopped_);
+                        }
+                        return;
+                    } else {
+                        std::cout << "Sent " << bytes_written << " bytes.\n";
+                    }
 
-                write_q.pop_front();
-                is_writing = false;
+                    write_q.pop_front();
+                    is_writing = false;
 
-                if (is_iframe) {
-                    std::lock_guard<std::mutex> lock(mtx_ssn);
-                    ssn = (ssn + 1) & 0x7FFFU;
+                    if (is_iframe) {
+                        std::lock_guard<std::mutex> ssn_lock(mtx_ssn);
+                        ssn = (ssn + 1) & 0x7FFFU;
+                    }
+
+                    flush_write_buffer_locked();
                 }
-
-                flush_write_buffer_locked();
 
                 t3.cancel();
                 handle_t3_timeout();
@@ -323,6 +406,7 @@ class Connection {
 
                 if (!sync_ok) {
                     std::cout << "[ERROR] Synchronization error\n";
+                    notify_ui_event(MessageType::PROT_ERR);
                 } else {
                     // restart the timer on t1.
                     t1.cancel();
@@ -342,7 +426,21 @@ class Connection {
                         connection_state = connection_state | 0x02U;
                         t1.cancel();
                         handle_t3_timeout();
+                        notify_ui_event(MessageType::CONN_UP);
 
+                    } else if (ctrl[0] == '\x13') {
+                        // STOPDT-ACT received from RTU
+                        craft_and_send_stopdt_con();
+                        connection_state &= ~0x02U;
+                        t2.cancel();
+                        t2_running_ = false;
+                        t3.cancel();
+                    } else if (ctrl[0] == '\x23') {
+                        // STOPDT-CON received
+                        std::cout << "[INFO] STOPDT-CON received, closing connection.\n";
+                        apci_parse_state = 0x00U;
+                        close_connection(false);
+                        return;
                     } else if (ctrl[0] == '\x43') {
                         // test-act received
                         craft_and_send_testfrcon();
@@ -378,6 +476,7 @@ class Connection {
                         handle_t3_timeout();
                     } else {
                         std::cout << "[ERROR] Synchronization error\n";
+                        notify_ui_event(MessageType::PROT_ERR);
                     }
                 }
 
@@ -427,6 +526,16 @@ class Connection {
         uint8_t buf[] = {0x68, 0x04, 0x83, 0x00, 0x00, 0x00};
 
         send_write_buffer((unsigned char *)buf, 6);
+        flush_write_buffer();
+    }
+
+    void craft_and_send_stopdt_act() {
+        send_write_buffer(BUFFER_DAT_IEC104::stopdt_act, 6);
+        flush_write_buffer();
+    }
+
+    void craft_and_send_stopdt_con() {
+        send_write_buffer(BUFFER_DAT_IEC104::stopdt_con, 6);
         flush_write_buffer();
     }
 
@@ -484,15 +593,7 @@ class Connection {
             if (!ec) {
                 // close connection.
                 std::cout << "[ERROR] T1 expired\n";
-                boost::system::error_code ec;
-                sock.shutdown(boost::asio::ip::tcp::socket::shutdown_both, ec);
-                sock.close(ec);
-                init_->store(true);
-
-                connection_state = 0x00U;  // reset connection state
-                // somehow stop all timers.
-                t1.cancel();
-
+                close_connection(!stopped_);
                 return;
             } else {
                 if (ec == boost::asio::error::operation_aborted) {
@@ -545,11 +646,65 @@ class Connection {
         });
     }
 
+    void process_client_mq() {
+        size_t n_msg = client_mq.get_num_msg();
+        if (n_msg == 0) {
+            return;
+        }
+
+        auto timeout = std::chrono::system_clock::now() + std::chrono::milliseconds(500);
+        uint priority;
+        size_t recvd_size;
+        std::vector<MessageQueueData> mdat(n_msg);
+
+        for (size_t i = 0; i < n_msg; i++) {
+            bool recvd = client_mq.timed_receive(&mdat[i], sizeof(MessageQueueData), recvd_size,
+                                                 priority, timeout);
+            if (!recvd) {
+                continue;
+            }
+
+            if (mdat[i].message_type == MessageType::SEND_ASDU) {
+                if ((connection_state & 0x02U) != 0 && !stopped_) {
+                    std::vector<uint8_t> send_m(mdat[i].data, mdat[i].data + mdat[i].length);
+                    craft_and_send_i_frame(send_m);
+                    if (!t1_running_) {
+                        handle_t1_timeout();
+                    }
+                }
+            } else if (mdat[i].message_type == MessageType::SEND_STOPDT) {
+                stopped_ = true;
+                if ((connection_state & 0x02U) != 0 && (connection_state & 0x04U) == 0) {
+                    connection_state = (connection_state & ~0x02U) | 0x04U;
+                    craft_and_send_stopdt_act();
+                    t1.cancel();
+                    handle_t1_timeout();
+                } else if ((connection_state & 0x04U) == 0) {
+                    close_connection(false);
+                }
+            } else if (mdat[i].message_type == MessageType::SEND_STARTDT) {
+                stopped_ = false;
+                next_reconnect_time_ = std::chrono::steady_clock::time_point::min();
+            }
+        }
+    }
+
     void single_loop() {
-        if ((connection_state & 0x01U) == 0) {
+        process_client_mq();
+
+        if (stopped_ && (connection_state & 0x04U) == 0) {
+            return;
+        }
+
+        if ((connection_state & 0x01U) == 0 && !stopped_) {
+            if (std::chrono::steady_clock::now() < next_reconnect_time_) {
+                return;
+            }
             // STARTDT-act not sent
             int status = initiate_conn_iec104();
             if (status != 0) {
+                next_reconnect_time_ = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                notify_ui_event(MessageType::CONN_FAIL);
                 return;
             }
             connection_state = connection_state | 0x01U;
@@ -559,7 +714,7 @@ class Connection {
             handle_t1_timeout();
         }
 
-        if (is_reading_->load(std::memory_order_relaxed) != true) {
+        if (is_reading_->load(std::memory_order_relaxed) != true && sock.is_open()) {
             read_buffer();
         }
         process_packet_apci();
@@ -581,50 +736,14 @@ class Connection {
             t2.cancel();
             t2_running_ = false;
         }
-
-        if ((connection_state & 0x02U) == 0) {
-            // STARTDT-con not received
-            return;
-        } else {
-            // startup the system to start sending acknowledgements and stuff.
-            {
-                // now look for stuff in the inter-process queue to get the stuff.
-                // push to ui_queue | pop from client_queue
-
-                auto timeout = std::chrono::system_clock::now() + std::chrono::milliseconds(500);
-                size_t n_msg = client_mq.get_num_msg();
-
-                uint priority;
-                size_t recvd_size;
-                MessageQueueData *mdat = new MessageQueueData[n_msg];
-                for (size_t i = 0; i < n_msg; i++) {
-                    bool recvd = client_mq.timed_receive((void *)((MessageQueueData *)(mdat + i)),
-                                                         sizeof(MessageQueueData), recvd_size,
-                                                         priority, timeout);
-                    if (recvd) {
-                        // received data -- process
-                        if (mdat[i].message_type == MessageType::SEND_ASDU) {
-                            std::vector<uint8_t> send_m(mdat[i].data,
-                                                        mdat[i].data + mdat[i].length);
-                            craft_and_send_i_frame(send_m);
-                            if (!t1_running_) {
-                                handle_t1_timeout();
-                            }
-                        }
-                    }
-                }
-
-                delete[] mdat;
-            }
-        }
-
-        // process_writes();
     }
 
    private:
     bool is_writing = false;  // used by the async write stuff.
     bool t2_running_ = false;
     bool t1_running_ = false;
+    bool stopped_ = false;
+    std::chrono::steady_clock::time_point next_reconnect_time_{};
 
     std::mutex mtx_rsn;
     std::mutex mtx_ssn;

@@ -1,6 +1,7 @@
 #include "asdu.hpp"
 
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 #include "definitions.hpp"
@@ -131,4 +132,70 @@ bool iec_parse_asdu(const uint8_t *asdu, size_t asdu_len, const asdu_config &cfg
     }
 
     return true;
+}
+
+static void write_le_var(uint8_t *dst, uint32_t val, uint8_t size) {
+    for (uint8_t i = 0; i < size; ++i) {
+        dst[i] = static_cast<uint8_t>((val >> (8 * i)) & 0xFF);
+    }
+}
+
+std::vector<uint8_t> craft_gi_asdu(const asdu_config &cfg, uint16_t ca, uint8_t qoi) {
+    std::vector<uint8_t> asdu(
+        cfg.tid_size + cfg.vsq_size + cfg.cot_size + cfg.ca_size + cfg.ioa_size + 1, 0);
+
+    size_t pos = 0;
+    write_le_var(&asdu[pos], IEC104::TypeIDs::C_IC_NA_1, cfg.tid_size);
+    pos += cfg.tid_size;
+
+    write_le_var(&asdu[pos], 0x01, cfg.vsq_size);
+    pos += cfg.vsq_size;
+
+    asdu[pos] = IEC104::COT::ACTIVATION;
+    if (cfg.cot_size == 2) {
+        asdu[pos + 1] = 0x00;
+    }
+    pos += cfg.cot_size;
+
+    write_le_var(&asdu[pos], ca, cfg.ca_size);
+    pos += cfg.ca_size;
+
+    // IOA is 0 for C_IC_NA_1
+    pos += cfg.ioa_size;
+
+    asdu[pos] = qoi;
+    return asdu;
+}
+
+bool is_gi_asdu(const ASDU &asdu) {
+    if (asdu.type_id == IEC104::TypeIDs::C_IC_NA_1) {
+        return true;
+    }
+    return (asdu.type_id == IEC104::TypeIDs::M_SP_NA_1 ||
+            asdu.type_id == IEC104::TypeIDs::M_DP_NA_1 ||
+            asdu.type_id == IEC104::TypeIDs::M_ME_NC_1) &&
+           asdu.cot == IEC104::COT::INTERROGATED_BY_STATION;
+}
+
+size_t serialize_info_obj(const ASDU &asdu, const iec104_info_obj_t &obj,
+                          uint8_t *out_buf, size_t max_len) {
+    if (!out_buf || max_len < 6) return 0;
+
+    out_buf[0] = asdu.type_id;
+    out_buf[1] = asdu.cot;
+    std::memcpy(out_buf + 2, &obj.ioa, sizeof(uint32_t));
+    size_t len = 6;
+
+    if (obj.type_id == IEC104::TypeIDs::M_SP_NA_1 ||
+        obj.type_id == IEC104::TypeIDs::M_SP_TB_1) {
+        if (len + 1 > max_len) return 0;
+        out_buf[len++] = obj.element.sp.siq;
+    } else if (obj.type_id == IEC104::TypeIDs::M_ME_NC_1 ||
+               obj.type_id == IEC104::TypeIDs::M_ME_TF_1) {
+        if (len + sizeof(float) + 1 > max_len) return 0;
+        std::memcpy(out_buf + len, &obj.element.me_float.value, sizeof(float));
+        len += sizeof(float);
+        out_buf[len++] = obj.element.me_float.qds;
+    }
+    return len;
 }
