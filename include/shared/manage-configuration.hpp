@@ -30,6 +30,7 @@ struct protocol_config {
 struct rtu_config {
     std::string ip_addr;
     int port;
+    uint16_t common_address;
     protocol_config pconfig;
     asdu_config asdu_conf;
 };

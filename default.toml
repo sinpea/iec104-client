@@ -1,6 +1,7 @@
 [[rtu]]
 ip_addr = "127.0.0.1" # Change to the Test Harness machine's IP if running remotely
 port = 2404
+common_address = 3
 k = 12
 w = 8
 t1 = 15

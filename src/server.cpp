@@ -103,9 +103,10 @@ bool send_asdu_to_rtu(uint32_t conn_id, const uint8_t *payload, uint8_t len) {
 std::string serialize_ws_status_packet(MessageTypeWebSocket type, uint32_t conn_id) {
     MessageWebSocket msg{};
     msg.ms_type = type;
-    std::memcpy(msg.data, &conn_id, sizeof(uint32_t));
+    msg.connection_id = conn_id;
+    msg.length = 0;
     return std::string(reinterpret_cast<const char *>(&msg),
-                       sizeof(MessageTypeWebSocket) + sizeof(uint32_t));
+                       sizeof(MessageTypeWebSocket) + sizeof(uint32_t) + sizeof(uint8_t));
 }
 
 void update_rtu_status(uint32_t conn_id, const std::string &status) {
@@ -113,18 +114,21 @@ void update_rtu_status(uint32_t conn_id, const std::string &status) {
     rtu_status[conn_id] = status;
 }
 
-std::string serialize_ws_asdu_packet(uint32_t conn_id, const uint8_t *asdu_bytes, uint8_t len) {
+std::string serialize_ws_parsed_asdu(const HandlerMessageData &hm_dt) {
     MessageWebSocket msg{};
     msg.ms_type = MessageTypeWebSocket::RECV_ASDU;
+    msg.connection_id = hm_dt.connection_id;
 
-    size_t copy_len = std::min<size_t>(len, sizeof(msg.data) - sizeof(uint32_t) - sizeof(uint8_t));
-    std::memcpy(msg.data, &conn_id, sizeof(uint32_t));
-    msg.data[sizeof(uint32_t)] = static_cast<uint8_t>(copy_len);
-    if (copy_len > 0 && asdu_bytes) {
-        std::memcpy(msg.data + sizeof(uint32_t) + 1, asdu_bytes, copy_len);
+    constexpr size_t max_objs = sizeof(msg.parsed.info_objs) / sizeof(msg.parsed.info_objs[0]);
+    size_t obj_count = std::min(hm_dt.info_obj.size(), max_objs);
+    msg.length = static_cast<uint8_t>(obj_count);
+    msg.parsed.asdu = hm_dt.asdu;
+    for (size_t i = 0; i < obj_count; ++i) {
+        msg.parsed.info_objs[i] = hm_dt.info_obj[i];
     }
 
-    size_t total_len = sizeof(MessageTypeWebSocket) + sizeof(uint32_t) + 1 + copy_len;
+    size_t header_sz = sizeof(MessageTypeWebSocket) + sizeof(uint32_t) + sizeof(uint8_t);
+    size_t total_len = header_sz + sizeof(ASDU) + obj_count * sizeof(iec104_info_obj_t);
     return std::string(reinterpret_cast<const char *>(&msg), total_len);
 }
 
@@ -162,7 +166,7 @@ void notify_handlers(std::unique_ptr<MessageQueueData> mq_dt) {
         if (run_queues.find(id) != run_queues.end() &&
             run_handlers.find(id) != run_handlers.end()) {
             if (run_queues[id]->write_available() > 0) {
-                run_queues[id]->push(std::move(hm_dt));
+                run_queues[id]->push(hm_dt);
                 run_handlers[id]->store(true);
                 routed_to_handler = true;
             }
@@ -170,8 +174,7 @@ void notify_handlers(std::unique_ptr<MessageQueueData> mq_dt) {
     }
 
     if (!routed_to_handler) {
-        broadcast_ws_binary(
-            serialize_ws_asdu_packet(mq_dt->connection_id, mq_dt->data, mq_dt->length));
+        broadcast_ws_binary(serialize_ws_parsed_asdu(hm_dt));
     }
 }
 
@@ -223,7 +226,7 @@ void handle_send_asdu(crow::websocket::connection *conn, uint32_t conn_id, const
     if (!send_asdu_to_rtu(conn_id, asdu_data, asdu_len)) {
         std::cerr << "[ERROR] Failed to forward SEND_ASDU for connection " << conn_id << '\n';
         if (conn) {
-            send_ws_binary(conn, serialize_ws_asdu_packet(conn_id, nullptr, 0));
+            send_ws_binary(conn, serialize_ws_status_packet(MessageTypeWebSocket::PROT_ERR, conn_id));
         }
     }
 }
@@ -254,15 +257,15 @@ void handle_gi(crow::websocket::connection *conn, uint32_t conn_id) {
         run_handlers.erase(id_);
     };
 
-    const auto &cfg = rtu_c[rtu_id_to_idx[conn_id]].asdu_conf;
-    std::vector<uint8_t> gi_asdu = craft_gi_asdu(cfg);
+    const auto &rtu = rtu_c[rtu_id_to_idx[conn_id]];
+    std::vector<uint8_t> gi_asdu = craft_gi_asdu(rtu.asdu_conf, rtu.common_address);
     if (!send_asdu_to_rtu(conn_id, gi_asdu.data(), static_cast<uint8_t>(gi_asdu.size()))) {
         cleanup();
         return;
     }
 
-    auto gi_ack_timeout = std::chrono::system_clock::now() + std::chrono::milliseconds(1000);
-    auto gi_ter_timeout = gi_ack_timeout + std::chrono::milliseconds(6000);
+    auto gi_ack_timeout = std::chrono::system_clock::now() + std::chrono::seconds(30);
+    auto gi_ter_timeout = gi_ack_timeout + std::chrono::seconds(30);
 
     bool gi_proc_finned = false;
     GI_STATES gi_state = GI_STATES::GI_SENT;
@@ -304,27 +307,13 @@ void handle_gi(crow::websocket::connection *conn, uint32_t conn_id) {
             if (msg.asdu.type_id == IEC104::TypeIDs::C_IC_NA_1) {
                 if (gi_state == GI_STATES::GI_SENT && msg.asdu.cot == IEC104::COT::ACTIVATION_CON) {
                     gi_state = GI_STATES::GI_ACKED;
-                    uint8_t status_payload[2] = {IEC104::TypeIDs::C_IC_NA_1,
-                                                 IEC104::COT::ACTIVATION_CON};
-                    send_ws_binary(conn, serialize_ws_asdu_packet(conn_id, status_payload, 2));
                 } else if (gi_state == GI_STATES::GI_ACKED &&
                            msg.asdu.cot == IEC104::COT::ACTIVATION_TERM) {
                     gi_state = GI_STATES::GI_TERM;
                     gi_proc_finned = true;
-                    uint8_t status_payload[2] = {IEC104::TypeIDs::C_IC_NA_1,
-                                                 IEC104::COT::ACTIVATION_TERM};
-                    send_ws_binary(conn, serialize_ws_asdu_packet(conn_id, status_payload, 2));
-                }
-            } else {
-                for (const auto &obj : msg.info_obj) {
-                    uint8_t buf[16]{};
-                    size_t len = serialize_info_obj(msg.asdu, obj, buf, sizeof(buf));
-                    if (len > 0) {
-                        send_ws_binary(conn, serialize_ws_asdu_packet(conn_id, buf,
-                                                                      static_cast<uint8_t>(len)));
-                    }
                 }
             }
+            send_ws_binary(conn, serialize_ws_parsed_asdu(msg));
         });
     }
 
@@ -426,43 +415,34 @@ int main(int argc, char *argv[]) {
             active_ws_conns.erase(&conn);
         })
         .onmessage([&](crow::websocket::connection &conn, const std::string &data, bool is_bin) {
-            if (!is_bin || data.size() < sizeof(MessageTypeWebSocket)) {
+            constexpr size_t header_sz =
+                sizeof(MessageTypeWebSocket) + sizeof(uint32_t) + sizeof(uint8_t);
+            if (!is_bin || data.size() < header_sz) {
                 return;  // we only expect valid binary data
             }
 
             MessageWebSocket dat{};
             std::memcpy(&dat, data.data(), std::min(data.size(), sizeof(MessageWebSocket)));
 
-            size_t payload_size = data.size() - sizeof(MessageTypeWebSocket);
-
-            auto extract_conn_id = [&]() -> uint32_t {
-                if (payload_size >= sizeof(uint32_t)) {
-                    uint32_t cid = 0;
-                    std::memcpy(&cid, dat.data, sizeof(uint32_t));
-                    return cid;
-                }
-                if (!rtu_c.empty()) {
-                    boost::system::error_code ec;
-                    return generate_connection_id(rtu_c[0].ip_addr, ec);
-                }
-                return 0;
-            };
+            uint32_t conn_id = dat.connection_id;
+            if (conn_id == 0 && !rtu_c.empty()) {
+                boost::system::error_code ec;
+                conn_id = generate_connection_id(rtu_c[0].ip_addr, ec);
+            }
 
             switch (dat.ms_type) {
                 case MessageTypeWebSocket::SEND_ASDU: {
-                    if (payload_size <= sizeof(uint32_t)) {
-                        std::cerr << "[Error] SEND_ASDU payload too small\n";
+                    size_t avail = data.size() - header_sz;
+                    uint8_t asdu_len = static_cast<uint8_t>(
+                        std::min<size_t>({dat.length, avail, sizeof(dat.data)}));
+                    if (asdu_len == 0) {
+                        std::cerr << "[Error] SEND_ASDU payload empty\n";
                         break;
                     }
-                    uint32_t conn_id = extract_conn_id();
-                    const uint8_t *asdu_ptr = dat.data + sizeof(uint32_t);
-                    uint8_t asdu_len = static_cast<uint8_t>(
-                        std::min<size_t>(payload_size - sizeof(uint32_t), 251));
-                    handle_send_asdu(&conn, conn_id, asdu_ptr, asdu_len);
+                    handle_send_asdu(&conn, conn_id, dat.data, asdu_len);
                     break;
                 }
                 case MessageTypeWebSocket::SEND_GI: {
-                    uint32_t conn_id = extract_conn_id();
                     std::thread([&conn, conn_id]() { handle_gi(&conn, conn_id); }).detach();
                     break;
                 }

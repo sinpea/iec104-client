@@ -21,6 +21,7 @@ void get_config(const std::string &file_pth, std::vector<rtu_config> &r_config) 
             if (const auto *rtu_tbl = i.as_table()) {
                 std::string ip_addr = (*rtu_tbl)["ip_addr"].value_or("127.0.0.1");
                 int port = (*rtu_tbl)["port"].value_or(2404);
+                uint16_t common_address = (*rtu_tbl)["common_address"].value_or(1);
                 uint k = (*rtu_tbl)["k"].value_or(12);
                 uint w = (*rtu_tbl)["w"].value_or(8);
                 uint t1 = (*rtu_tbl)["t1"].value_or(15);
@@ -35,6 +36,7 @@ void get_config(const std::string &file_pth, std::vector<rtu_config> &r_config) 
 
                 rtu_config rfc = {ip_addr,
                                   port,
+                                  common_address,
                                   {k, w, t1, t2, t3},
                                   {ioa_size, cot_size, ca_size, vsq_size, tid_size}};
                 r_config.push_back(rfc);

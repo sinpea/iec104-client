@@ -239,13 +239,12 @@ class Connection {
 
         auto buf = write_q.front().data();
         size_t n_bytes = write_q.front().size();
-        bool is_iframe = check_if_iframe(buf);
 
         auto buf_s = boost::asio::buffer(buf, n_bytes);
         boost::asio::async_write(
             sock, buf_s,
-            [this, is_iframe, alive = is_alive_](const boost::system::error_code &ec,
-                                                  std::size_t bytes_written) {
+            [this, alive = is_alive_](const boost::system::error_code &ec,
+                                      std::size_t bytes_written) {
                 if (!*alive) {
                     return;
                 }
@@ -266,11 +265,6 @@ class Connection {
 
                     write_q.pop_front();
                     is_writing = false;
-
-                    if (is_iframe) {
-                        std::lock_guard<std::mutex> ssn_lock(mtx_ssn);
-                        ssn = (ssn + 1) & 0x7FFFU;
-                    }
 
                     flush_write_buffer_locked();
                 }
@@ -551,12 +545,16 @@ class Connection {
         {
             std::lock_guard<std::mutex> lock(mtx_ssn);
             iframe_n_s = ((ssn & 0x7FFFU) << 1);
+            ssn = (ssn + 1) & 0x7FFFU;
         }
 
         {
             std::lock_guard<std::mutex> lock(mtx_rsn);
             iframe_n_r = ((rsn & 0x7FFFU) << 1);
+            updt_r = rsn;
         }
+        t2.cancel();
+        t2_running_ = false;
 
         apci->control_1 = iframe_n_s;
         apci->control_2 = iframe_n_r;
